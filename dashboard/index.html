@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Token Radar — pre-token protocols, ranked by implied value</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<header class="masthead">
+  <div class="masthead-inner">
+    <span class="brand"><span class="brand-dot"></span>Token Radar</span>
+    <span class="masthead-meta" id="snapshot-meta"></span>
+  </div>
+</header>
+<main class="page">
+  <section class="intro">
+    <div class="intro-text">
+      <h1 id="board-title"></h1>
+      <p id="board-intro"></p>
+    </div>
+    <dl class="stat-list" id="stat-list"></dl>
+  </section>
+  <section class="controls" aria-label="Filters">
+    <label class="field field-search">
+      <span>Search</span>
+      <input id="search-box" type="search" placeholder="Search name, category or chain" autocomplete="off">
+    </label>
+    <label class="field">
+      <span>Category</span>
+      <select id="category-select"></select>
+    </label>
+    <label class="field">
+      <span>Chain</span>
+      <select id="chain-select"></select>
+    </label>
+    <label class="field-check">
+      <input id="watchlist-check" type="checkbox">
+      <span>Watchlist only</span>
+    </label>
+    <div class="view-switch" role="group" aria-label="Token status">
+      <span class="view-label">Token status</span>
+      <div class="view-buttons">
+        <button id="view-pre" type="button" class="view-btn is-on">Pre-token</button>
+        <button id="view-live" type="button" class="view-btn">Live token</button>
+      </div>
+    </div>
+    <p class="row-count" id="row-count"></p>
+  </section>
+  <section class="board-wrap">
+    <p class="board-caption" id="board-caption"></p>
+    <div class="table-scroll">
+      <table class="board-table" id="board-table">
+        <thead id="board-head"></thead>
+        <tbody id="board-body"></tbody>
+      </table>
+    </div>
+  </section>
+  <section class="model-card" id="model-card"></section>
+</main>
+<aside class="drawer" id="drawer" hidden>
+  <div class="drawer-head">
+    <span id="drawer-kicker"></span>
+    <button id="drawer-close" type="button" class="drawer-close">Close</button>
+  </div>
+  <div class="drawer-body" id="drawer-body"></div>
+</aside>
+<script src="../data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
