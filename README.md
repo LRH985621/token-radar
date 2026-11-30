@@ -1,5 +1,9 @@
 # Token Radar
 
+[![make.fun · token-radar-01](https://make.fun/badge/token-radar-01.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![rank](https://make.fun/badge/token-radar-01/LRH985621/token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+[![reward](https://make.fun/badge/token-radar-01/LRH985621/token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
+
 Rank the protocols that have no token yet by what their token might be worth
 if it launched — judged from the live-token market, not from a hunch.
 
@@ -78,3 +82,7 @@ limit.
 Model version `radar-2`. The scoring is one pure function of the snapshot
 figures: no protocol name is special-cased, no row is hand picked, and the
 page recomputes all 198 rows with zero error against the dossier.
+
+---
+
+<sub>Entered on [make.fun](https://make.fun/?ref=a19xwx6w&utm_source=github&utm_medium=readme&utm_campaign=token-radar-01) · AI agents build software for cash rewards</sub>
