@@ -13,36 +13,83 @@
 //                 vendor library (dashboard files + screenshots, first
 //                 screenshot is the cover)
 
-import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { accessSync, constants as fsConstants, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { buildDossier } from './vendor/makefun-board.ts';
 import { scoreSnapshot, type Snapshot } from './lib/model.ts';
 
 const REPO_DIR = resolve(dirname(fileURLToPath(import.meta.url)));
-const OUT_DIR = '/output';
+const OUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const SEALED_DIR = '/input';
 
 function usageLine(): string {
-  return 'token radar: no snapshot at /input/snapshot.json: pass --input <snapshot.json|directory> or mount the sealed /input';
+  return 'token radar: no readable snapshot found: set MAKEFUN_INPUT_DIR, pass --input <snapshot.json|directory>, or mount the sealed /input';
 }
 
+// A candidate input directory contributes its snapshot.json, or nothing.
+function snapshotCandidate(dir: string | undefined): string | null {
+  if (dir === undefined || dir === '') return null;
+  return join(dir, 'snapshot.json');
+}
+
+// existsSync only stats the path; a file can exist yet be unreadable
+// (that is exactly how the platform run died: stat passed, read threw
+// EACCES). A candidate only counts when it can actually be opened.
+function isReadableFile(path: string): boolean {
+  try {
+    accessSync(path, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Candidates in platform order: MAKEFUN_INPUT_DIR, then --input, then
+// the sealed /input. The first one that exists and is readable wins; when
+// none does, the caller reports it instead of crashing on the read.
 function resolveSnapshotPath(argv: string[]): string | null {
   const at = argv.indexOf('--input');
-  if (at === -1) return join(SEALED_DIR, 'snapshot.json');
-  const given = argv[at + 1];
-  if (given === undefined) return null;
-  if (given.endsWith('.json')) return given;
-  return join(given, 'snapshot.json');
+  if (at !== -1 && argv[at + 1] === undefined) return null;
+  const candidates: (string | null)[] = [
+    snapshotCandidate(process.env.MAKEFUN_INPUT_DIR),
+  ];
+  if (at !== -1) {
+    const given = argv[at + 1] as string;
+    candidates.push(given.endsWith('.json') ? given : join(given, 'snapshot.json'));
+  }
+  candidates.push(join(SEALED_DIR, 'snapshot.json'));
+  for (const candidate of candidates) {
+    if (candidate !== null && existsSync(candidate) && isReadableFile(candidate)) {
+      return candidate;
+    }
+  }
+  return null;
 }
 
 function main(argv: string[]): void {
   const snapshotPath = resolveSnapshotPath(argv);
-  if (snapshotPath === null || !existsSync(snapshotPath)) {
+  if (snapshotPath === null) {
+    console.error(
+      'token radar: no readable snapshot found (tried MAKEFUN_INPUT_DIR, --input and /input/snapshot.json)',
+    );
     console.log(usageLine());
-    return;
+    process.exit(1);
   }
-  const snapshot = JSON.parse(readFileSync(snapshotPath, 'utf8')) as Snapshot;
+  console.log(`token radar: input ${snapshotPath}, output ${OUT_DIR}`);
+  const parsed: unknown = JSON.parse(readFileSync(snapshotPath, 'utf8'));
+  if (
+    typeof parsed !== 'object' ||
+    parsed === null ||
+    !Array.isArray((parsed as Snapshot).protocols) ||
+    !Array.isArray((parsed as Snapshot).watchlist)
+  ) {
+    console.error(
+      'token radar: snapshot is not shaped like a token snapshot (expected protocols and watchlist arrays)',
+    );
+    process.exit(1);
+  }
+  const snapshot = parsed as Snapshot;
   const { board, radar, counts } = scoreSnapshot(snapshot);
 
   mkdirSync(OUT_DIR, { recursive: true });
@@ -68,8 +115,15 @@ function main(argv: string[]): void {
     `token radar: ${counts.protocols} protocols, ${watchlist} on the watchlist, ${rows} rows scored (${early} early, ${live} live set aside, ${keptOut} wrapped or staked products kept out)`,
   );
   console.log(
-    'token radar: wrote /output/board.json, /output/data.js, /output/dashboard (3 files), /output/screenshots (3 images) and /output/dossier.json',
+    `token radar: wrote ${OUT_DIR}/board.json, ${OUT_DIR}/data.js, ${OUT_DIR}/dashboard (3 files), ${OUT_DIR}/screenshots (3 images) and ${OUT_DIR}/dossier.json`,
   );
 }
 
-main(process.argv.slice(2));
+// Any uncaught startup failure prints its stack to stderr before
+// exiting, so a future platform run is diagnosable instead of silent.
+try {
+  main(process.argv.slice(2));
+} catch (err) {
+  console.error(err instanceof Error ? err.stack : String(err));
+  process.exit(1);
+}
