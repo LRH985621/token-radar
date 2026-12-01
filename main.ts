@@ -46,8 +46,10 @@ function isReadableFile(path: string): boolean {
 }
 
 // Candidates in platform order: MAKEFUN_INPUT_DIR, then --input, then
-// the sealed /input. The first one that exists and is readable wins; when
-// none does, the caller reports it instead of crashing on the read.
+// the sealed /input, then the kit's documented layout (input/ beside the
+// repo) and the platform's repo root. The first one that exists and is
+// readable wins; when none does, the caller reports it instead of crashing
+// on the read.
 function resolveSnapshotPath(argv: string[]): string | null {
   const at = argv.indexOf('--input');
   if (at !== -1 && argv[at + 1] === undefined) return null;
@@ -59,6 +61,10 @@ function resolveSnapshotPath(argv: string[]): string | null {
     candidates.push(given.endsWith('.json') ? given : join(given, 'snapshot.json'));
   }
   candidates.push(join(SEALED_DIR, 'snapshot.json'));
+  // Last resorts: the kit's documented layout (input/ beside the repo) and
+  // the platform's repo root. Both are read-only checks.
+  candidates.push(join(REPO_DIR, 'input', 'snapshot.json'));
+  candidates.push(join('/bot', 'input', 'snapshot.json'));
   for (const candidate of candidates) {
     if (candidate !== null && existsSync(candidate) && isReadableFile(candidate)) {
       return candidate;
@@ -71,12 +77,12 @@ function main(argv: string[]): void {
   const snapshotPath = resolveSnapshotPath(argv);
   if (snapshotPath === null) {
     console.error(
-      'token radar: no readable snapshot found (tried MAKEFUN_INPUT_DIR, --input and /input/snapshot.json)',
+      'token radar: no readable snapshot found (tried MAKEFUN_INPUT_DIR, --input, /input/snapshot.json, input/ beside the repo and /bot/input/snapshot.json)',
     );
     console.log(usageLine());
     process.exit(1);
   }
-  console.log(`token radar: input ${snapshotPath}, output ${OUT_DIR}`);
+  console.log(`token radar: input ${snapshotPath}, output ${OUT_DIR}, node ${process.version}, cwd ${process.cwd()}`);
   const parsed: unknown = JSON.parse(readFileSync(snapshotPath, 'utf8'));
   if (
     typeof parsed !== 'object' ||
