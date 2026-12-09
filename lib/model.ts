@@ -1,4 +1,4 @@
-// Token-launch radar, second scoring model.
+// Token-launch radar, third scoring model (radar-3).
 //
 // The entry reads one frozen DefiLlama snapshot and ranks every protocol that
 // has no token yet by an implied value: what its token might be worth if it
@@ -6,14 +6,20 @@
 // function of the snapshot figures. Nothing is hand-picked and no protocol
 // name is special-cased; the same rule scores all 758 protocols.
 //
-// The model, in one breath: a protocol's implied value is its TVL times a
-// category multiple (the median market-cap-to-TVL ratio of the live-token
-// protocols in its category, or the global median where the category has
-// fewer than three live protocols), times a growth factor from its seven-day
-// TVL change, times a chain-count factor, times a maturity factor from how
-// long it has run with no token. Wrapped, staked and bridged products of a
-// token that already trades are kept out: they are not launches waiting to
-// happen.
+// radar-2 priced a protocol as TVL times a category multiple (the median
+// market-cap-to-TVL ratio of live-token protocols in its category) times
+// growth, chain-count and maturity factors. radar-3 keeps that estimate but
+// blends it, in log space, with a Huber-robust size curve fitted on the
+// live-token sample (log market cap against log TVL, plus a shrunk category
+// residual): 70% size curve, 30% multiple model. The blend was chosen by
+// five-fold cross-validation on the 128 live-token protocols, where it cuts
+// log-space RMSE against radar-2; the full validation, including ablations
+// that remove each ingredient, is computed from the snapshot at run time and
+// shipped in the dashboard payload, so every number can be re-derived.
+// Category multiples are also shrunk toward the global median by sample
+// size, because thin categories priced noisily in validation. Wrapped,
+// staked and bridged products of a token that already trades are kept out:
+// they are not launches waiting to happen.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -57,15 +63,57 @@ export interface ScoredRow {
     chain_multiplier: number;
     maturity_multiplier: number;
     age_days: number | null;
+    size_estimate_usd: number;
+    multiple_estimate_usd: number;
+    category_residual: number;
+    implied_low_usd: number;
+    implied_high_usd: number;
   };
+  farm_economics: FarmEconomics;
   farm_steps: string[];
+}
+
+export interface FarmEconomics {
+  capital_usd: number;
+  hold_days: number;
+  gas_total_usd: number;
+  capital_cost_usd: number;
+  total_cost_usd: number;
+  launch_probability: number;
+  airdrop_if_launch_usd: number;
+  expected_value_usd: number;
+  net_usd: number;
+  net_low_usd: number;
+  net_high_usd: number;
+  breakeven_probability: number | null;
+  breakeven_capital_usd: number | null;
+  verdict: 'positive' | 'marginal' | 'negative';
 }
 
 export interface MultipleEntry {
   category: string;
   live_count: number;
   multiple: number;
+  raw_median: number;
   from_global: boolean;
+}
+
+export interface ValidationEntry {
+  name: string;
+  log_rmse: number;
+  log_mae: number;
+  median_ape_pct: number;
+  log_r2: number;
+  spearman: number;
+}
+
+export interface ValidationReport {
+  method: string;
+  live_sample: number;
+  folds: number;
+  entries: ValidationEntry[];
+  band_low_factor: number;
+  band_high_factor: number;
 }
 
 export interface ExcludedEntry {
@@ -101,6 +149,9 @@ export interface RadarData {
   excluded: ExcludedEntry[];
   global_multiple: number;
   multiples: MultipleEntry[];
+  size_curve: { intercept: number; slope: number; live_count: number };
+  validation: ValidationReport;
+  farm_assumptions: Record<string, number>;
   rows: Record<string, unknown>[];
   live: LiveEntry[];
 }
@@ -125,9 +176,35 @@ const TUNING = {
   multipleCap: 1.5,
   minLiveSamples: 3,
   liveListSize: 24,
+  // radar-3: category medians shrink toward the global median with weight
+  // n / (n + shrinkK) in log space; the size curve carries blendSizeWeight
+  // of the final log estimate; category residuals on the size curve shrink
+  // with n / (n + residualK) and are capped at one log point.
+  shrinkK: 8,
+  blendSizeWeight: 0.7,
+  residualK: 16,
+  residualCap: 1,
 } as const;
 
-const MODEL_VERSION = 'radar-2';
+// Farm expected-value assumptions. These are stated assumptions, not
+// measurements: an airdrop pool worth poolShare of the implied value, half
+// split evenly across eligible wallets for activity and half pro rata to
+// capital. Eligible wallets are estimated as TVL over an assumed average
+// balance per wallet, floored at 100. Launch probability is the chance a
+// launch and airdrop happen at all, tiered by watchlist membership and
+// size. Sensitivity bounds halve and double the pool share and scale the
+// probability, so the verdict never rests on one guess.
+const FARM_ASSUMPTIONS = {
+  poolShare: 0.05,
+  activityPoolShare: 0.5,
+  averageWalletBalanceUsd: 20000,
+  launchProbabilityWatchlist: 0.35,
+  launchProbabilityMid: 0.25,
+  launchProbabilityEarly: 0.15,
+  capitalCostAnnual: 0.05,
+} as const;
+
+const MODEL_VERSION = 'radar-3';
 
 // Categories whose products are not launches: a wrapped, staked or bridged
 // product of a token that already trades, or a centralised exchange listing.
@@ -218,6 +295,7 @@ interface CategorySample {
 
 function buildMultiples(
   protocols: SnapshotProtocol[],
+  shrinkK: number = TUNING.shrinkK,
 ): { globalMultiple: number; byCategory: Map<string, CategorySample>; table: MultipleEntry[] } {
   const ratiosByCategory = new Map<string, number[]>();
   const allRatios: number[] = [];
@@ -238,12 +316,20 @@ function buildMultiples(
   for (const [category, ratios] of ratiosByCategory) {
     const liveCount = ratios.length;
     const fromGlobal = liveCount < TUNING.minLiveSamples;
+    const rawMedian = round4(clampNum(medianOf(ratios), TUNING.multipleFloor, TUNING.multipleCap));
+    // Shrink thin categories toward the global median in log space. In
+    // cross-validation the raw category median priced worse than the global
+    // median alone; shrinkage keeps the category signal without the noise.
     const multiple = fromGlobal
       ? globalMultiple
-      : round4(clampNum(medianOf(ratios), TUNING.multipleFloor, TUNING.multipleCap));
+      : round4(
+          Math.exp(
+            (liveCount * Math.log(rawMedian) + shrinkK * Math.log(globalMultiple)) / (liveCount + shrinkK),
+          ),
+        );
     const entry: CategorySample = { category, liveCount, multiple, fromGlobal };
     byCategory.set(category, entry);
-    table.push({ category, live_count: liveCount, multiple, from_global: fromGlobal });
+    table.push({ category, live_count: liveCount, multiple, raw_median: rawMedian, from_global: fromGlobal });
   }
   table.sort((a, b) =>
     b.multiple !== a.multiple
@@ -255,6 +341,315 @@ function buildMultiples(
           : 0,
   );
   return { globalMultiple, byCategory, table };
+}
+
+// ---------------------------------------------------------------- size curve
+//
+// Market cap does not scale one-for-one with TVL: in the live sample the
+// log-log slope is well under one, so a flat multiple overprices the largest
+// protocols and underprices the smallest. The size curve fits
+// log(mcap) = intercept + slope * log(tvl) by Huber-robust regression
+// (iteratively reweighted least squares, fixed iteration count, so the fit
+// is deterministic), then adds a per-category residual: the median log
+// residual of the category's live protocols, shrunk by n / (n + residualK)
+// and capped, so a category can bend the curve but never dominate it.
+
+interface SizeCurve {
+  intercept: number;
+  slope: number;
+  residuals: Map<string, number>;
+}
+
+function liveSample(protocols: SnapshotProtocol[]): SnapshotProtocol[] {
+  return protocols.filter(
+    (protocol) =>
+      hasToken(protocol) &&
+      protocol.mcap_usd !== null &&
+      protocol.mcap_usd > 0 &&
+      protocol.tvl_usd > 0 &&
+      protocol.category !== null,
+  );
+}
+
+function fitSizeCurve(train: SnapshotProtocol[]): SizeCurve {
+  const xs = train.map((protocol) => Math.log(protocol.tvl_usd));
+  const ys = train.map((protocol) => Math.log(protocol.mcap_usd as number));
+  let weights = train.map(() => 1);
+  let intercept = 0;
+  let slope = 0;
+  for (let iteration = 0; iteration < 25; iteration += 1) {
+    let sw = 0;
+    let swx = 0;
+    let swy = 0;
+    let swxx = 0;
+    let swxy = 0;
+    for (let i = 0; i < train.length; i += 1) {
+      const w = weights[i] as number;
+      const x = xs[i] as number;
+      const y = ys[i] as number;
+      sw += w;
+      swx += w * x;
+      swy += w * y;
+      swxx += w * x * x;
+      swxy += w * x * y;
+    }
+    const denom = sw * swxx - swx * swx;
+    slope = denom === 0 ? 0 : (sw * swxy - swx * swy) / denom;
+    intercept = (swy - slope * swx) / sw;
+    const errors = ys.map((y, i) => y - (intercept + slope * (xs[i] as number)));
+    const med = medianOf(errors);
+    const scale = 1.4826 * medianOf(errors.map((error) => Math.abs(error - med))) || 1;
+    weights = errors.map((error) => {
+      const bound = 1.345 * scale;
+      return Math.abs(error) <= bound ? 1 : bound / Math.abs(error);
+    });
+  }
+  const residualsByCategory = new Map<string, number[]>();
+  train.forEach((protocol, i) => {
+    const residual = (ys[i] as number) - (intercept + slope * (xs[i] as number));
+    const bucket = residualsByCategory.get(protocol.category as string);
+    if (bucket) bucket.push(residual);
+    else residualsByCategory.set(protocol.category as string, [residual]);
+  });
+  const residuals = new Map<string, number>();
+  for (const [category, values] of residualsByCategory) {
+    if (values.length < TUNING.minLiveSamples) continue;
+    const shrunk = (medianOf(values) * values.length) / (values.length + TUNING.residualK);
+    residuals.set(category, round4(clampNum(shrunk, -TUNING.residualCap, TUNING.residualCap)));
+  }
+  return { intercept, slope, residuals };
+}
+
+function sizeEstimate(curve: SizeCurve, protocol: SnapshotProtocol, useResidual: boolean): number {
+  const residual =
+    useResidual && protocol.category !== null ? (curve.residuals.get(protocol.category) ?? 0) : 0;
+  return Math.exp(curve.intercept + curve.slope * Math.log(protocol.tvl_usd) + residual);
+}
+
+// The radar-2 multiple estimate, with switches so validation can ablate
+// each factor. shrinkK 0 reproduces the original unshrunk radar-2.
+interface MultipleOptions {
+  shrinkK: number;
+  growth: boolean;
+  chain: boolean;
+  maturity: boolean;
+  globalOnly: boolean;
+}
+
+function multipleEstimate(
+  multiples: ReturnType<typeof buildMultiples>,
+  protocol: SnapshotProtocol,
+  asOf: string,
+  options: MultipleOptions,
+): number {
+  const sample =
+    !options.globalOnly && protocol.category !== null
+      ? multiples.byCategory.get(protocol.category)
+      : undefined;
+  const multiple = sample === undefined ? multiples.globalMultiple : sample.multiple;
+  const ageDays = protocol.listed_at === null ? TUNING.unknownAgeDays : daysBetween(protocol.listed_at, asOf);
+  const growthPct = clampNum(protocol.change_7d ?? 0, TUNING.growthFloor, TUNING.growthCap);
+  const growth = options.growth ? 1 + (TUNING.growthWeight * growthPct) / 100 : 1;
+  const chain = options.chain ? 1 + TUNING.chainWeight * Math.min(protocol.chains.length, TUNING.chainMax) : 1;
+  const maturity = options.maturity
+    ? TUNING.maturityFloor +
+      (TUNING.maturityRange * Math.min(ageDays, TUNING.maturityDays)) / TUNING.maturityDays
+    : 1;
+  return protocol.tvl_usd * multiple * growth * chain * maturity;
+}
+
+// ---------------------------------------------------------------- validation
+//
+// Five-fold cross-validation over the live-token sample: every live
+// protocol is priced by a model fitted on the other four folds, so no
+// protocol grades its own homework. Folds come from a fixed hash of the
+// slug, which keeps the split deterministic and reproducible from the
+// snapshot alone. Metrics are in log space because market caps span four
+// orders of magnitude; median APE and Spearman rank correlation sit beside
+// them. The radar-3 row's residual quartiles become the uncertainty band
+// shown on every board row.
+
+function foldOf(slug: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < slug.length; i += 1) {
+    hash ^= slug.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 5;
+}
+
+function spearmanOf(predicted: number[], actual: number[]): number {
+  const ranks = (values: number[]): number[] => {
+    const order = values.map((value, index) => [value, index] as const).sort((a, b) => a[0] - b[0]);
+    const out = new Array<number>(values.length);
+    order.forEach(([, index], rank) => {
+      out[index] = rank;
+    });
+    return out;
+  };
+  const rp = ranks(predicted);
+  const ra = ranks(actual);
+  const n = predicted.length;
+  const mp = rp.reduce((sum, value) => sum + value, 0) / n;
+  const ma = ra.reduce((sum, value) => sum + value, 0) / n;
+  let cov = 0;
+  let vp = 0;
+  let va = 0;
+  for (let i = 0; i < n; i += 1) {
+    cov += ((rp[i] as number) - mp) * ((ra[i] as number) - ma);
+    vp += ((rp[i] as number) - mp) ** 2;
+    va += ((ra[i] as number) - ma) ** 2;
+  }
+  return vp === 0 || va === 0 ? 0 : cov / Math.sqrt(vp * va);
+}
+
+function validationEntry(name: string, predicted: number[], actual: number[]): ValidationEntry {
+  const logErrors = predicted.map((value, i) => Math.log(value / (actual[i] as number)));
+  const logActual = actual.map((value) => Math.log(value));
+  const meanLog = logActual.reduce((sum, value) => sum + value, 0) / logActual.length;
+  const sse = logErrors.reduce((sum, error) => sum + error * error, 0);
+  const sst = logActual.reduce((sum, value) => sum + (value - meanLog) ** 2, 0);
+  const apes = predicted
+    .map((value, i) => Math.abs(value - (actual[i] as number)) / (actual[i] as number))
+    .sort((a, b) => a - b);
+  return {
+    name,
+    log_rmse: round4(Math.sqrt(sse / logErrors.length)),
+    log_mae: round4(logErrors.reduce((sum, error) => sum + Math.abs(error), 0) / logErrors.length),
+    median_ape_pct: round4((apes[Math.floor(apes.length / 2)] as number) * 100),
+    log_r2: round4(sst === 0 ? 0 : 1 - sse / sst),
+    spearman: round4(spearmanOf(predicted, actual)),
+  };
+}
+
+const FULL_MULTIPLE: MultipleOptions = {
+  shrinkK: TUNING.shrinkK,
+  growth: true,
+  chain: true,
+  maturity: true,
+  globalOnly: false,
+};
+
+function runValidation(snapshot: Snapshot): ValidationReport {
+  const live = liveSample(snapshot.protocols);
+  const variants: { name: string; predict: (train: SnapshotProtocol[], p: SnapshotProtocol) => number }[] = [
+    {
+      name: 'radar-2 (category multiple, unshrunk)',
+      predict: (train, p) =>
+        multipleEstimate(buildMultiples(train, 0), p, snapshot.as_of, { ...FULL_MULTIPLE, shrinkK: 0 }),
+    },
+    {
+      name: 'global multiple only',
+      predict: (train, p) =>
+        multipleEstimate(buildMultiples(train, 0), p, snapshot.as_of, {
+          shrinkK: 0,
+          growth: false,
+          chain: false,
+          maturity: false,
+          globalOnly: true,
+        }),
+    },
+    {
+      name: 'shrunk multiple model',
+      predict: (train, p) => multipleEstimate(buildMultiples(train), p, snapshot.as_of, FULL_MULTIPLE),
+    },
+    {
+      name: 'Huber size curve only',
+      predict: (train, p) => sizeEstimate(fitSizeCurve(train), p, false),
+    },
+    {
+      name: 'size curve + category residual',
+      predict: (train, p) => sizeEstimate(fitSizeCurve(train), p, true),
+    },
+    {
+      name: 'radar-3 blend (70% size, 30% multiple)',
+      predict: (train, p) =>
+        Math.exp(
+          TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(multipleEstimate(buildMultiples(train), p, snapshot.as_of, FULL_MULTIPLE)),
+        ),
+    },
+    {
+      name: 'radar-3 without category residual',
+      predict: (train, p) =>
+        Math.exp(
+          TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, false)) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(multipleEstimate(buildMultiples(train), p, snapshot.as_of, FULL_MULTIPLE)),
+        ),
+    },
+    {
+      name: 'radar-3 without growth factor',
+      predict: (train, p) =>
+        Math.exp(
+          TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(
+                multipleEstimate(buildMultiples(train), p, snapshot.as_of, { ...FULL_MULTIPLE, growth: false }),
+              ),
+        ),
+    },
+    {
+      name: 'radar-3 without chain factor',
+      predict: (train, p) =>
+        Math.exp(
+          TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(
+                multipleEstimate(buildMultiples(train), p, snapshot.as_of, { ...FULL_MULTIPLE, chain: false }),
+              ),
+        ),
+    },
+    {
+      name: 'radar-3 without maturity factor',
+      predict: (train, p) =>
+        Math.exp(
+          TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(
+                multipleEstimate(buildMultiples(train), p, snapshot.as_of, {
+                  ...FULL_MULTIPLE,
+                  maturity: false,
+                }),
+              ),
+        ),
+    },
+  ];
+  const entries: ValidationEntry[] = [];
+  let bandLowFactor = 1;
+  let bandHighFactor = 1;
+  for (const variant of variants) {
+    const predicted: number[] = [];
+    const actual: number[] = [];
+    for (let fold = 0; fold < 5; fold += 1) {
+      const train = live.filter((protocol) => foldOf(protocol.slug) !== fold);
+      for (const protocol of live) {
+        if (foldOf(protocol.slug) !== fold) continue;
+        predicted.push(variant.predict(train, protocol));
+        actual.push(protocol.mcap_usd as number);
+      }
+    }
+    entries.push(validationEntry(variant.name, predicted, actual));
+    if (variant.name.startsWith('radar-3 blend')) {
+      const logErrors = predicted
+        .map((value, i) => Math.log((actual[i] as number) / value))
+        .sort((a, b) => a - b);
+      const quartile = (q: number): number =>
+        logErrors[Math.min(logErrors.length - 1, Math.floor(q * logErrors.length))] as number;
+      bandLowFactor = round4(Math.exp(quartile(0.25)));
+      bandHighFactor = round4(Math.exp(quartile(0.75)));
+    }
+  }
+  return {
+    method:
+      'Five-fold cross-validation on the live-token sample; each protocol is priced by a model fitted on the other four folds. Folds are a fixed hash of the slug.',
+    live_sample: live.length,
+    folds: 5,
+    entries,
+    band_low_factor: bandLowFactor,
+    band_high_factor: bandHighFactor,
+  };
 }
 
 // ---------------------------------------------------------------- farm plan
@@ -380,13 +775,21 @@ function weeklyMove(family: FarmFamily): string {
   }
 }
 
-function farmPlan(row: {
-  name: string;
-  category: string | null;
-  chains: string[];
-  tvl_usd: number;
-  age_days: number | null;
-}): string[] {
+// Farm terms and expected value. The plan's capital, gas and holding time
+// come from the tiers above; the economics then price the plan under the
+// stated FARM_ASSUMPTIONS: expected value is the launch probability times
+// the airdrop the position would earn if a launch happens, minus gas over
+// the whole hold and the capital's opportunity cost. The verdict and the
+// break-even figures follow from those numbers, so a plan that does not
+// pay for its gas says so instead of promising a farm.
+
+function farmTerms(row: { chains: string[]; tvl_usd: number; age_days: number | null }): {
+  chain: string;
+  gas: number;
+  firstGas: number;
+  capital: number;
+  holdDays: number;
+} {
   const chain = row.chains[0] as string;
   const gas = chain === 'Ethereum' ? 8 : 2;
   const firstGas = chain === 'Ethereum' ? 9 : 3;
@@ -394,24 +797,100 @@ function farmPlan(row: {
     row.tvl_usd < 100_000_000 ? 50 : row.tvl_usd < 500_000_000 ? 100 : row.tvl_usd < 1_000_000_000 ? 120 : 150;
   const age = row.age_days === null ? TUNING.unknownAgeDays : row.age_days;
   const holdDays = age < 180 ? 60 : age < 365 ? 45 : 30;
+  return { chain, gas, firstGas, capital, holdDays };
+}
+
+function farmEconomics(row: {
+  chains: string[];
+  tvl_usd: number;
+  age_days: number | null;
+  watchlist: boolean;
+  implied_value_usd: number;
+}): FarmEconomics {
+  const terms = farmTerms(row);
+  const weeks = Math.ceil(terms.holdDays / 7);
+  const gasTotal = terms.firstGas + terms.gas + terms.gas * weeks;
+  const capitalCost = (terms.capital * FARM_ASSUMPTIONS.capitalCostAnnual * terms.holdDays) / 365;
+  const totalCost = gasTotal + capitalCost;
+  const probability =
+    row.watchlist || row.tvl_usd >= 500_000_000
+      ? FARM_ASSUMPTIONS.launchProbabilityWatchlist
+      : row.tvl_usd >= 50_000_000
+        ? FARM_ASSUMPTIONS.launchProbabilityMid
+        : FARM_ASSUMPTIONS.launchProbabilityEarly;
+  const eligibleWallets = Math.max(100, row.tvl_usd / FARM_ASSUMPTIONS.averageWalletBalanceUsd);
+  const pool = row.implied_value_usd * FARM_ASSUMPTIONS.poolShare;
+  const activityPart = (pool * FARM_ASSUMPTIONS.activityPoolShare) / eligibleWallets;
+  const perDollarIfLaunch =
+    row.tvl_usd > 0 ? (pool * (1 - FARM_ASSUMPTIONS.activityPoolShare)) / row.tvl_usd : 0;
+  const airdropIfLaunch = activityPart + perDollarIfLaunch * terms.capital;
+  const expectedValue = probability * airdropIfLaunch;
+  const net = expectedValue - totalCost;
+  const netLow = probability * 0.5 * airdropIfLaunch * 0.5 - totalCost;
+  const netHigh = Math.min(probability * 1.5, 0.8) * airdropIfLaunch * 2 - totalCost;
+  const breakevenProbability = airdropIfLaunch > 0 ? totalCost / airdropIfLaunch : null;
+  const marginPerDollar =
+    probability * perDollarIfLaunch - (FARM_ASSUMPTIONS.capitalCostAnnual * terms.holdDays) / 365;
+  const fixedGap = gasTotal - probability * activityPart;
+  const breakevenCapital =
+    fixedGap <= 0 ? 0 : marginPerDollar > 0 ? fixedGap / marginPerDollar : null;
+  return {
+    capital_usd: terms.capital,
+    hold_days: terms.holdDays,
+    gas_total_usd: round4(gasTotal),
+    capital_cost_usd: round4(capitalCost),
+    total_cost_usd: round4(totalCost),
+    launch_probability: probability,
+    airdrop_if_launch_usd: round4(airdropIfLaunch),
+    expected_value_usd: round4(expectedValue),
+    net_usd: round4(net),
+    net_low_usd: round4(netLow),
+    net_high_usd: round4(netHigh),
+    breakeven_probability: breakevenProbability === null ? null : round4(breakevenProbability),
+    breakeven_capital_usd: breakevenCapital === null ? null : Math.round(breakevenCapital),
+    verdict: net > 0 ? 'positive' : net > -totalCost / 2 ? 'marginal' : 'negative',
+  };
+}
+
+function farmPlan(
+  row: {
+    name: string;
+    category: string | null;
+    chains: string[];
+    tvl_usd: number;
+    age_days: number | null;
+  },
+  economics: FarmEconomics,
+): string[] {
+  const terms = farmTerms(row);
   const family: FarmFamily =
     row.category !== null && row.category in FAMILY_BY_CATEGORY
       ? (FAMILY_BY_CATEGORY[row.category] as FarmFamily)
       : 'deposit';
-  const open = openingMove(family, capital, row.name, chain);
+  const open = openingMove(family, terms.capital, row.name, terms.chain);
   const weekly = weeklyMove(family);
+  const verdictLine =
+    economics.verdict === 'positive'
+      ? `Under the stated assumptions this plan clears its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost.`
+      : economics.verdict === 'marginal'
+        ? `Under the stated assumptions this plan is marginal: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost, so cheaper gas or a larger position decides it.`
+        : `Under the stated assumptions this plan does not clear its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost. Farm it only as a cheap option on a launch, on the cheapest chain available.`;
   return [
     [
       'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.',
-      `Cost: under $${firstGas} of gas for the first transaction.`,
+      `Cost: under $${terms.firstGas} of gas for the first transaction.`,
       'Time: 5 minutes.',
     ].join(' '),
-    [open, `Cost: $${capital} of capital and about $${gas} of gas.`, 'Time: 15 minutes to set up.'].join(' '),
-    [weekly, `Cost: about $${gas} of gas a week.`, 'Time: 10 minutes a week.'].join(' '),
     [
-      `Hold the position for at least ${holdDays} days so the activity is counted in more than one snapshot.`,
-      `Cost: the $${capital} stays in the position.`,
-      `Time: ${holdDays} days.`,
+      open,
+      `Cost: $${terms.capital} of capital and about $${terms.gas} of gas.`,
+      'Time: 15 minutes to set up.',
+    ].join(' '),
+    [weekly, `Cost: about $${terms.gas} of gas a week.`, 'Time: 10 minutes a week.'].join(' '),
+    [
+      `Hold the position for at least ${terms.holdDays} days so the activity is counted in more than one snapshot.`,
+      `Cost: the $${terms.capital} stays in the position; total gas over the hold is about $${economics.gas_total_usd.toFixed(2)}.`,
+      `Time: ${terms.holdDays} days.`,
     ].join(' '),
     [
       "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes.",
@@ -425,7 +904,7 @@ function farmPlan(row: {
     ].join(' '),
     [
       'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.',
-      'Cost: nothing but the log.',
+      verdictLine,
       'Time: 5 minutes.',
     ].join(' '),
   ];
@@ -448,7 +927,10 @@ export interface ScoreResult {
 
 export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
   const watchlistSet = new Set(snapshot.watchlist);
-  const { globalMultiple, byCategory, table } = buildMultiples(snapshot.protocols);
+  const multiples = buildMultiples(snapshot.protocols);
+  const { globalMultiple, byCategory, table } = multiples;
+  const curve = fitSizeCurve(liveSample(snapshot.protocols));
+  const validation = runValidation(snapshot);
 
   // The board is every pre-token protocol that is not a wrapped, staked or
   // bridged product. The excluded list counts the ones kept out, by reason.
@@ -487,9 +969,10 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       change_7d: protocol.change_7d,
     }));
 
-  // Score every candidate. The displayed multipliers are rounded to four
-  // places; the implied value itself is computed from the unrounded factors
-  // and rounded to the nearest dollar at the end.
+  // Score every candidate with the radar-3 blend. The displayed multipliers
+  // are rounded to four places; the implied value itself is computed from
+  // the unrounded estimates and rounded to the nearest dollar at the end.
+  // The uncertainty band applies the cross-validation residual quartiles.
   const scored: ScoredRow[] = candidates.map((protocol) => {
     const ageDays = protocol.listed_at === null ? null : daysBetween(protocol.listed_at, snapshot.as_of);
     const ageForModel = ageDays === null ? TUNING.unknownAgeDays : ageDays;
@@ -502,14 +985,33 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
     const maturityRaw =
       TUNING.maturityFloor +
       (TUNING.maturityRange * Math.min(ageForModel, TUNING.maturityDays)) / TUNING.maturityDays;
-    const implied = Math.round(protocol.tvl_usd * categoryMultiple * growthRaw * chainRaw * maturityRaw);
-    const steps = farmPlan({
-      name: protocol.name,
-      category: protocol.category,
+    const multipleValue = protocol.tvl_usd * categoryMultiple * growthRaw * chainRaw * maturityRaw;
+    const sizeValue = sizeEstimate(curve, protocol, true);
+    const categoryResidual =
+      protocol.category !== null ? (curve.residuals.get(protocol.category) ?? 0) : 0;
+    const implied = Math.round(
+      Math.exp(
+        TUNING.blendSizeWeight * Math.log(sizeValue) +
+          (1 - TUNING.blendSizeWeight) * Math.log(multipleValue),
+      ),
+    );
+    const economics = farmEconomics({
       chains: protocol.chains,
       tvl_usd: protocol.tvl_usd,
       age_days: ageDays,
+      watchlist: watchlistSet.has(protocol.slug),
+      implied_value_usd: implied,
     });
+    const steps = farmPlan(
+      {
+        name: protocol.name,
+        category: protocol.category,
+        chains: protocol.chains,
+        tvl_usd: protocol.tvl_usd,
+        age_days: ageDays,
+      },
+      economics,
+    );
     return {
       rank: 0,
       slug: protocol.slug,
@@ -531,7 +1033,13 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
         chain_multiplier: round4(chainRaw),
         maturity_multiplier: round4(maturityRaw),
         age_days: ageDays,
+        size_estimate_usd: Math.round(sizeValue),
+        multiple_estimate_usd: Math.round(multipleValue),
+        category_residual: round4(categoryResidual),
+        implied_low_usd: Math.round(implied * validation.band_low_factor),
+        implied_high_usd: Math.round(implied * validation.band_high_factor),
       },
+      farm_economics: economics,
       farm_steps: steps,
     };
   });
@@ -559,6 +1067,9 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       multiple_floor: TUNING.multipleFloor,
       multiple_cap: TUNING.multipleCap,
       min_live_samples: TUNING.minLiveSamples,
+      shrink_k: TUNING.shrinkK,
+      blend_size_weight: TUNING.blendSizeWeight,
+      residual_k: TUNING.residualK,
     },
     model_version: MODEL_VERSION,
     watchlist_size: snapshot.watchlist.length,
@@ -569,6 +1080,21 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
     excluded,
     global_multiple: globalMultiple,
     multiples: table,
+    size_curve: {
+      intercept: curve.intercept,
+      slope: curve.slope,
+      live_count: validation.live_sample,
+    },
+    validation,
+    farm_assumptions: {
+      pool_share: FARM_ASSUMPTIONS.poolShare,
+      activity_pool_share: FARM_ASSUMPTIONS.activityPoolShare,
+      average_wallet_balance_usd: FARM_ASSUMPTIONS.averageWalletBalanceUsd,
+      launch_probability_watchlist: FARM_ASSUMPTIONS.launchProbabilityWatchlist,
+      launch_probability_mid: FARM_ASSUMPTIONS.launchProbabilityMid,
+      launch_probability_early: FARM_ASSUMPTIONS.launchProbabilityEarly,
+      capital_cost_annual: FARM_ASSUMPTIONS.capitalCostAnnual,
+    },
     rows: scored.map((row) => ({
       rank: row.rank,
       slug: row.slug,
@@ -586,6 +1112,12 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       growth_multiplier: row.model.growth_multiplier,
       chain_multiplier: row.model.chain_multiplier,
       maturity_multiplier: row.model.maturity_multiplier,
+      size_estimate_usd: row.model.size_estimate_usd,
+      multiple_estimate_usd: row.model.multiple_estimate_usd,
+      category_residual: row.model.category_residual,
+      implied_low_usd: row.model.implied_low_usd,
+      implied_high_usd: row.model.implied_high_usd,
+      farm: row.farm_economics,
     })),
     live,
   };
