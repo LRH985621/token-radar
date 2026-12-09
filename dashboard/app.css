@@ -422,3 +422,4 @@ th.sortable .sort-arrow { color: var(--gold); margin-left: 4px; }
   .field input[type="search"] { width: 100%; }
   .intro-text h1 { font-size: 27px; }
 }
+.multiple-table tr.row-strong td { font-weight: 700; color: var(--ink); }

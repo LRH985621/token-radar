@@ -120,8 +120,19 @@
   // ------------------------------------------------------------ model card
 
   function renderModelCard() {
+    var v = RADAR.validation;
+    var blend = null;
+    var radar2 = null;
+    v.entries.forEach(function (entry) {
+      if (entry.name.indexOf('radar-3 blend') === 0) blend = entry;
+      if (entry.name.indexOf('radar-2') === 0) radar2 = entry;
+    });
     var formula =
-      'implied = round( tvl_usd \u00d7 categoryMultiple \u00d7 (1 + clamp(change_7d, -80, 200) / 100 \u00d7 0.6) \u00d7 (1 + min(chains, 8) \u00d7 0.02) \u00d7 (0.5 + min(age_days, 1460) / 1460 \u00d7 0.6) )';
+      'implied = exp( 0.7 \u00d7 log(sizeCurve) + 0.3 \u00d7 log(multipleModel) )\n' +
+      'sizeCurve = exp(' + RADAR.size_curve.intercept.toFixed(3) + ' + ' + RADAR.size_curve.slope.toFixed(3) +
+      ' \u00d7 log(tvl_usd) + categoryResidual)\n' +
+      'multipleModel = tvl_usd \u00d7 shrunkCategoryMultiple \u00d7 (1 + clamp(change_7d, -80, 200) / 100 \u00d7 0.6)' +
+      ' \u00d7 (1 + min(chains, 8) \u00d7 0.02) \u00d7 (0.5 + min(age_days, 1460) / 1460 \u00d7 0.6)';
     var note =
       'Kept out of the board: ' +
       RADAR.excluded_total +
@@ -132,34 +143,53 @@
       '). A product of a traded token cannot launch one.';
     $('model-card').innerHTML =
       '<h2>How implied value is computed</h2>' +
-      '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked.</p>' +
-      '<pre class="formula">' +
-      escapeHtml(formula) +
-      '</pre>' +
-      '<p>categoryMultiple is the median market-cap-to-TVL ratio of live-token protocols in the same category. Where a category has fewer than 3 live protocols, the global median of ' +
-      GLOBAL_MEDIAN.toFixed(3) +
-      ' is used instead. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
-      '<h3>Category multiples from the live market</h3>' +
-      '<table class="multiple-table"><thead><tr><th>Category</th><th class="num">Live protocols</th><th class="num">Multiple</th><th>Source</th></tr></thead><tbody>' +
-      RADAR.multiples
-        .map(function (entry) {
-          return (
-            '<tr><td>' +
-            escapeHtml(entry.category) +
-            '</td><td class="num">' +
-            entry.live_count +
-            '</td><td class="num">' +
-            entry.multiple.toFixed(3) +
-            '</td><td>' +
-            (entry.from_global ? 'global' : 'category') +
-            '</td></tr>'
-          );
-        })
-        .join('') +
+      '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked. ' +
+      'radar-3 blends two estimates in log space: a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
+      ' live-token protocols (market cap grows sublinearly with TVL, slope ' + RADAR.size_curve.slope.toFixed(2) +
+      ', plus a shrunk per-category residual), and the category-multiple model, whose multiples are shrunk toward the global median of ' +
+      GLOBAL_MEDIAN.toFixed(3) + ' by sample size. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
+      '<pre class="formula">' + escapeHtml(formula) + '</pre>' +
+      '<h3>Does it work? Cross-validation on live tokens</h3>' +
+      '<p>' + escapeHtml(v.method) + ' radar-3 cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
+      ' (radar-2) to ' + blend.log_rmse.toFixed(3) + ' and lifts Spearman rank correlation from ' +
+      radar2.spearman.toFixed(3) + ' to ' + blend.spearman.toFixed(3) +
+      '. The pure size curve scores slightly better still; the blend keeps the category, growth and maturity signals the board is read by, at a small measured cost. ' +
+      'Each row\u2019s uncertainty band applies the blend\u2019s residual quartiles (\u00d7' + v.band_low_factor.toFixed(2) +
+      ' to \u00d7' + v.band_high_factor.toFixed(2) + '), because a point estimate without its error is a promise, not a model.</p>' +
+      '<table class="multiple-table"><thead><tr><th>Model</th><th class="num">log RMSE</th><th class="num">log MAE</th><th class="num">Median APE</th><th class="num">log R\u00b2</th><th class="num">Spearman</th></tr></thead><tbody>' +
+      v.entries.map(function (entry) {
+        var strong = entry.name.indexOf('radar-3 blend') === 0;
+        return '<tr' + (strong ? ' class="row-strong"' : '') + '><td>' + escapeHtml(entry.name) + '</td>' +
+          '<td class="num">' + entry.log_rmse.toFixed(3) + '</td>' +
+          '<td class="num">' + entry.log_mae.toFixed(3) + '</td>' +
+          '<td class="num">' + entry.median_ape_pct.toFixed(1) + '%</td>' +
+          '<td class="num">' + entry.log_r2.toFixed(3) + '</td>' +
+          '<td class="num">' + entry.spearman.toFixed(3) + '</td></tr>';
+      }).join('') +
       '</tbody></table>' +
-      '<p class="exclusion-note">' +
-      escapeHtml(note) +
-      '</p>';
+      '<h3>Category multiples from the live market</h3>' +
+      '<p>Raw medians from thin categories priced worse than the global median in validation, so each multiple is shrunk toward it with weight n / (n + 8) in log space. Categories with fewer than 3 live protocols use the global median.</p>' +
+      '<table class="multiple-table"><thead><tr><th>Category</th><th class="num">Live protocols</th><th class="num">Raw median</th><th class="num">Shrunk multiple</th><th>Source</th></tr></thead><tbody>' +
+      RADAR.multiples.map(function (entry) {
+        return '<tr><td>' + escapeHtml(entry.category) + '</td>' +
+          '<td class="num">' + entry.live_count + '</td>' +
+          '<td class="num">' + entry.raw_median.toFixed(3) + '</td>' +
+          '<td class="num">' + entry.multiple.toFixed(3) + '</td>' +
+          '<td>' + (entry.from_global ? 'global' : 'category') + '</td></tr>';
+      }).join('') +
+      '</tbody></table>' +
+      '<h3>Farm economics, with the assumptions showing</h3>' +
+      '<p>Each farm plan is priced, not just listed. Assumed: an airdrop pool worth ' +
+      Math.round(RADAR.farm_assumptions.pool_share * 100) + '% of implied value, half split evenly across eligible wallets ' +
+      '(estimated as TVL over an assumed $' + RADAR.farm_assumptions.average_wallet_balance_usd.toLocaleString('en-US') +
+      ' average balance) and half pro rata to capital; launch probability ' +
+      Math.round(RADAR.farm_assumptions.launch_probability_watchlist * 100) + '% for watchlist or large protocols, ' +
+      Math.round(RADAR.farm_assumptions.launch_probability_mid * 100) + '% mid-size, ' +
+      Math.round(RADAR.farm_assumptions.launch_probability_early * 100) + '% early; capital costs ' +
+      Math.round(RADAR.farm_assumptions.capital_cost_annual * 100) + '% a year while it sits. ' +
+      'Expected value minus gas and capital cost gives the verdict on every row \u2014 including the rows where the honest answer is that the farm does not pay for its gas. ' +
+      'Sensitivity bounds halve and double the pool share and scale the probability.</p>' +
+      '<p class="exclusion-note">' + escapeHtml(note) + '</p>';
   }
 
   // ------------------------------------------------------------ farm plan
@@ -325,6 +355,19 @@
     var holdDays = age < 180 ? 60 : age < 365 ? 45 : 30;
     var family = FARM_BY_CATEGORY[row.category] || FARM_DEPOSIT;
     var open = family.open(cap, row.name, chain);
+    var econ = row.farm;
+    var verdictLine =
+      econ.verdict === 'positive'
+        ? 'Under the stated assumptions this plan clears its costs: expected value $' +
+          econ.expected_value_usd.toFixed(2) + ' against $' + econ.total_cost_usd.toFixed(2) +
+          ' of gas and capital cost.'
+        : econ.verdict === 'marginal'
+          ? 'Under the stated assumptions this plan is marginal: expected value $' +
+            econ.expected_value_usd.toFixed(2) + ' against $' + econ.total_cost_usd.toFixed(2) +
+            ' of gas and capital cost, so cheaper gas or a larger position decides it.'
+          : 'Under the stated assumptions this plan does not clear its costs: expected value $' +
+            econ.expected_value_usd.toFixed(2) + ' against $' + econ.total_cost_usd.toFixed(2) +
+            ' of gas and capital cost. Farm it only as a cheap option on a launch, on the cheapest chain available.';
     return [
       'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.' +
         ' Cost: under $' +
@@ -336,15 +379,18 @@
         holdDays +
         ' days so the activity is counted in more than one snapshot. Cost: the $' +
         cap +
-        ' stays in the position. Time: ' +
+        ' stays in the position; total gas over the hold is about $' +
+        econ.gas_total_usd.toFixed(2) +
+        '. Time: ' +
         holdDays +
         ' days.',
       "Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes." +
         ' Cost: no fee to check, and never pay to claim. Time: 10 minutes.',
       "Check every contract address against the protocol's own docs first, and ignore direct messages and lookalike claim sites." +
         ' Cost: nothing to check. Time: 5 minutes.',
-      'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it.' +
-        ' Cost: nothing but the log. Time: 5 minutes.',
+      'Write the wallet, the dates and every transaction in a farm log so you can repeat the position or unwind it. ' +
+        verdictLine +
+        ' Time: 5 minutes.',
     ];
   }
 
@@ -356,7 +402,11 @@
     var chainFactor = 1 + 0.02 * Math.min(row.chains.length, 8);
     var age = row.age_days === null ? 365 : row.age_days;
     var maturity = 0.5 + (0.6 * Math.min(age, 1460)) / 1460;
-    return Math.round(row.tvl_usd * row.category_multiple * growth * chainFactor * maturity);
+    var multipleModel = row.tvl_usd * row.category_multiple * growth * chainFactor * maturity;
+    var sizeCurve = Math.exp(
+      RADAR.size_curve.intercept + RADAR.size_curve.slope * Math.log(row.tvl_usd) + row.category_residual
+    );
+    return Math.round(Math.exp(0.7 * Math.log(sizeCurve) + 0.3 * Math.log(multipleModel)));
   }
 
   // ------------------------------------------------------------ filtering
@@ -602,13 +652,29 @@
         modelRow('Chains (' + row.chains.length + ')', row.chain_multiplier.toFixed(4)) +
         modelRow('Age with no token', ageLabel(row.age_days)) +
         modelRow('Maturity multiplier', row.maturity_multiplier.toFixed(4)) +
-        modelRow('Implied value', money(row.implied_value_usd), true) +
+        modelRow('Multiple-model estimate', money(row.multiple_estimate_usd)) +
+        modelRow('Size-curve estimate', money(row.size_estimate_usd)) +
+        modelRow('Category residual (log)', row.category_residual.toFixed(4)) +
+        modelRow('Implied value (70/30 blend)', money(row.implied_value_usd), true) +
+        modelRow('Uncertainty band (CV quartiles)', money(row.implied_low_usd) + ' \u2013 ' + money(row.implied_high_usd)) +
         '</dl>' +
         '<p class="recompute-note">Model ' +
         escapeHtml(RADAR.model_version) +
         ': the same function scores every protocol. The page recomputes this row as ' +
         money(checked) +
         ', the same number board.json carries. This is an estimate, not a price.</p>' +
+        '<h3>Farm economics</h3>' +
+        '<dl class="model-rows">' +
+        modelRow('Capital / hold', money(row.farm.capital_usd) + ' / ' + row.farm.hold_days + ' days') +
+        modelRow('Gas over the hold', '$' + row.farm.gas_total_usd.toFixed(2)) +
+        modelRow('Launch probability (assumed)', Math.round(row.farm.launch_probability * 100) + '%') +
+        modelRow('Airdrop if it launches', money(row.farm.airdrop_if_launch_usd)) +
+        modelRow('Expected value', '$' + row.farm.expected_value_usd.toFixed(2)) +
+        modelRow('Total cost (gas + capital)', '$' + row.farm.total_cost_usd.toFixed(2)) +
+        modelRow('Net expected value', '$' + row.farm.net_usd.toFixed(2), true) +
+        modelRow('Sensitivity (low \u2013 high)', '$' + row.farm.net_low_usd.toFixed(2) + ' \u2013 $' + row.farm.net_high_usd.toFixed(2)) +
+        modelRow('Verdict', row.farm.verdict) +
+        '</dl>' +
         '<h3>Farm plan</h3>' +
         '<ol class="farm-list">' +
         farmSteps(row)
