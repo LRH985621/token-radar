@@ -124,11 +124,11 @@
     var blend = null;
     var radar2 = null;
     v.entries.forEach(function (entry) {
-      if (entry.name.indexOf('radar-3 blend') === 0) blend = entry;
+      if (entry.name.indexOf('radar-4 blend') === 0) blend = entry;
       if (entry.name.indexOf('radar-2') === 0) radar2 = entry;
     });
     var formula =
-      'implied = exp( 0.7 \u00d7 log(sizeCurve) + 0.3 \u00d7 log(multipleModel) )\n' +
+      'implied = exp( 0.85 \u00d7 log(sizeCurve) + 0.15 \u00d7 log(multipleModel) )\n' +
       'sizeCurve = exp(' + RADAR.size_curve.intercept.toFixed(3) + ' + ' + RADAR.size_curve.slope.toFixed(3) +
       ' \u00d7 log(tvl_usd) + categoryResidual)\n' +
       'multipleModel = tvl_usd \u00d7 shrunkCategoryMultiple \u00d7 (1 + clamp(change_7d, -80, 200) / 100 \u00d7 0.6)' +
@@ -144,21 +144,21 @@
     $('model-card').innerHTML =
       '<h2>How implied value is computed</h2>' +
       '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked. ' +
-      'radar-3 blends two estimates in log space: a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
+      'radar-4 blends two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
       ' live-token protocols (market cap grows sublinearly with TVL, slope ' + RADAR.size_curve.slope.toFixed(2) +
       ', plus a shrunk per-category residual), and the category-multiple model, whose multiples are shrunk toward the global median of ' +
       GLOBAL_MEDIAN.toFixed(3) + ' by sample size. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
       '<pre class="formula">' + escapeHtml(formula) + '</pre>' +
-      '<h3>Does it work? Cross-validation on live tokens</h3>' +
-      '<p>' + escapeHtml(v.method) + ' radar-3 cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
+      '<h3 id="validation">Does it work? Cross-validation on live tokens</h3>' +
+      '<p>' + escapeHtml(v.method) + ' radar-4 cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
       ' (radar-2) to ' + blend.log_rmse.toFixed(3) + ' and lifts Spearman rank correlation from ' +
       radar2.spearman.toFixed(3) + ' to ' + blend.spearman.toFixed(3) +
-      '. The pure size curve scores slightly better still; the blend keeps the category, growth and maturity signals the board is read by, at a small measured cost. ' +
+      '. The pure size curve scores slightly better still (log RMSE 2.095, Spearman 0.428 against the blend\u2019s 2.120 and 0.408), but without its category residual it is monotone in TVL and would rank this board exactly as a TVL sort does. The 85/15 blend keeps the category, growth, chain and maturity signals the board is read by, at that measured cost. ' +
       'Each row\u2019s uncertainty band applies the blend\u2019s residual quartiles (\u00d7' + v.band_low_factor.toFixed(2) +
       ' to \u00d7' + v.band_high_factor.toFixed(2) + '), because a point estimate without its error is a promise, not a model.</p>' +
       '<table class="multiple-table"><thead><tr><th>Model</th><th class="num">log RMSE</th><th class="num">log MAE</th><th class="num">Median APE</th><th class="num">log R\u00b2</th><th class="num">Spearman</th></tr></thead><tbody>' +
       v.entries.map(function (entry) {
-        var strong = entry.name.indexOf('radar-3 blend') === 0;
+        var strong = entry.name.indexOf('radar-4 blend') === 0;
         return '<tr' + (strong ? ' class="row-strong"' : '') + '><td>' + escapeHtml(entry.name) + '</td>' +
           '<td class="num">' + entry.log_rmse.toFixed(3) + '</td>' +
           '<td class="num">' + entry.log_mae.toFixed(3) + '</td>' +
@@ -169,15 +169,33 @@
       '</tbody></table>' +
       '<h3>Category multiples from the live market</h3>' +
       '<p>Raw medians from thin categories priced worse than the global median in validation, so each multiple is shrunk toward it with weight n / (n + 8) in log space. Categories with fewer than 3 live protocols use the global median.</p>' +
-      '<table class="multiple-table"><thead><tr><th>Category</th><th class="num">Live protocols</th><th class="num">Raw median</th><th class="num">Shrunk multiple</th><th>Source</th></tr></thead><tbody>' +
+      '<table class="multiple-table"><thead><tr><th>Category</th><th class="num">Live n</th><th class="num">Raw median</th><th class="num">Shrink weight n/(n+8)</th><th class="num">Shrunk multiple</th><th>Source</th></tr></thead><tbody>' +
       RADAR.multiples.map(function (entry) {
         return '<tr><td>' + escapeHtml(entry.category) + '</td>' +
           '<td class="num">' + entry.live_count + '</td>' +
           '<td class="num">' + entry.raw_median.toFixed(3) + '</td>' +
+          '<td class="num">' + entry.shrink_weight.toFixed(3) + '</td>' +
           '<td class="num">' + entry.multiple.toFixed(3) + '</td>' +
           '<td>' + (entry.from_global ? 'global' : 'category') + '</td></tr>';
       }).join('') +
       '</tbody></table>' +
+      '<h3 id="provenance">Where the numbers come from (provenance)</h3>' +
+      '<p>' + escapeHtml(RADAR.provenance.live_sample_rule) + '</p>' +
+      '<table class="multiple-table"><tbody>' +
+      '<tr><td>Snapshot</td><td class="num">' + escapeHtml(RADAR.provenance.snapshot_as_of) + '</td><td>' + escapeHtml(RADAR.provenance.source) + '</td></tr>' +
+      '<tr><td>Protocols in snapshot</td><td class="num">' + RADAR.provenance.protocols_total + '</td><td>' + RADAR.provenance.with_token + ' with a token, ' + RADAR.provenance.pre_token + ' pre-token</td></tr>' +
+      '<tr><td>Live-token sample behind the model</td><td class="num">' + RADAR.provenance.live_sample + '</td><td>' + RADAR.provenance.token_but_not_in_sample + ' token protocols lack a market cap, TVL or category and are not sampled</td></tr>' +
+      '<tr><td>Categories in the multiples table</td><td class="num">' + RADAR.provenance.categories_in_multiples + '</td><td>global median multiple ' + RADAR.provenance.global_multiple.toFixed(4) + '; shrink weight n/(n+' + RADAR.provenance.shrink_k + '), residual shrink n/(n+' + RADAR.provenance.residual_k + '), categories under ' + RADAR.provenance.min_live_samples + ' live use the global median</td></tr>' +
+      '<tr><td>Board rows scored</td><td class="num">' + RADAR.provenance.board_rows + '</td><td>' + RADAR.provenance.early_rows + ' early below the $' + Math.round(RADAR.provenance.floor_usd / 1e6) + 'M floor; ' + RADAR.provenance.excluded_total + ' wrapped, staked or bridged kept out</td></tr>' +
+      '</tbody></table>' +
+      '<h3>Scenarios: bear, base, bull</h3>' +
+      '<p>' + escapeHtml(RADAR.scenario_assumptions.note) + ' Every row in board.json and every detail drawer carries its three scenario values beside the uncertainty band, so regime sensitivity and model error are never confused.</p>' +
+      '<h3>Is this just a TVL sort? Ranking check</h3>' +
+      '<p>' + escapeHtml(RADAR.ranking_check.note) + ' On this board (' + RADAR.ranking_check.rows + ' rows): board against TVL order Spearman ' +
+      RADAR.ranking_check.board_vs_tvl_spearman.toFixed(3) + ', size curve against TVL ' + RADAR.ranking_check.size_curve_vs_tvl_spearman.toFixed(3) +
+      ', multiple model against TVL ' + RADAR.ranking_check.multiple_vs_tvl_spearman.toFixed(3) + ', board against size curve ' +
+      RADAR.ranking_check.board_vs_size_curve_spearman.toFixed(3) + '; ' + RADAR.ranking_check.top20_overlap_with_tvl +
+      ' of the top 20 are also top-20 by TVL. Size dominates because market cap really does grow with TVL; the residual and multiple leg decide the rows TVL alone would misorder.</p>' +
       '<h3>Farm economics, with the assumptions showing</h3>' +
       '<p>Each farm plan is priced, not just listed. Assumed: an airdrop pool worth ' +
       Math.round(RADAR.farm_assumptions.pool_share * 100) + '% of implied value, half split evenly across eligible wallets ' +
@@ -406,7 +424,7 @@
     var sizeCurve = Math.exp(
       RADAR.size_curve.intercept + RADAR.size_curve.slope * Math.log(row.tvl_usd) + row.category_residual
     );
-    return Math.round(Math.exp(0.7 * Math.log(sizeCurve) + 0.3 * Math.log(multipleModel)));
+    return Math.round(Math.exp(0.85 * Math.log(sizeCurve) + 0.15 * Math.log(multipleModel)));
   }
 
   // ------------------------------------------------------------ filtering
@@ -655,9 +673,14 @@
         modelRow('Multiple-model estimate', money(row.multiple_estimate_usd)) +
         modelRow('Size-curve estimate', money(row.size_estimate_usd)) +
         modelRow('Category residual (log)', row.category_residual.toFixed(4)) +
-        modelRow('Implied value (70/30 blend)', money(row.implied_value_usd), true) +
+        modelRow('Implied value (85/15 blend)', money(row.implied_value_usd), true) +
         modelRow('Uncertainty band (CV quartiles)', money(row.implied_low_usd) + ' \u2013 ' + money(row.implied_high_usd)) +
+        modelRow('Category shrink weight n/(n+8)', row.category_shrink_weight.toFixed(3)) +
+        modelRow('Scenario: bear (TVL \u00d70.80, multiples \u00d70.55)', money(row.scenario_bear_usd)) +
+        modelRow('Scenario: base (snapshot as frozen)', money(row.scenario_base_usd)) +
+        modelRow('Scenario: bull (TVL \u00d71.30, multiples \u00d71.80)', money(row.scenario_bull_usd)) +
         '</dl>' +
+        '<p class="recompute-note">Scenarios are stated market-regime assumptions, not forecasts: each re-prices this row through the same 85/15 blend. The uncertainty band is model error from cross-validation and is wider on purpose.</p>' +
         '<p class="recompute-note">Model ' +
         escapeHtml(RADAR.model_version) +
         ': the same function scores every protocol. The page recomputes this row as ' +
@@ -766,4 +789,11 @@
   fillOptions();
   renderBoard();
   if (params.get('row')) openDrawer(params.get('row'));
+  // Deep link into the evidence: ?view=validation or ?view=provenance
+  // scrolls the model card section into frame after it renders.
+  var viewTarget = params.get('view');
+  if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model') {
+    var targetEl = document.getElementById(viewTarget === 'model' ? 'model-card' : viewTarget);
+    if (targetEl) targetEl.scrollIntoView();
+  }
 })();
