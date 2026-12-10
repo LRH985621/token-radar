@@ -117,6 +117,62 @@
     })
     .join('');
 
+  // ------------------------------------------------------------ charts
+  //
+  // Hand-written SVG, no library: the live-token scatter with the fitted
+  // size curve, and the out-of-fold residual histogram. Both read only the
+  // payload, so the pictures re-derive from the snapshot like the tables.
+
+  function scatterSvg() {
+    var chart = RADAR.chart;
+    var w = 560, h = 340, padL = 52, padR = 14, padT = 14, padB = 42;
+    var xs = chart.points.map(function (p) { return p.log_tvl; });
+    var ys = chart.points.map(function (p) { return p.log_mcap; });
+    var x0 = Math.floor(Math.min.apply(null, xs)), x1 = Math.ceil(Math.max.apply(null, xs));
+    var y0 = Math.floor(Math.min.apply(null, ys)), y1 = Math.ceil(Math.max.apply(null, ys));
+    function X(v) { return padL + ((v - x0) / (x1 - x0)) * (w - padL - padR); }
+    function Y(v) { return h - padB - ((v - y0) / (y1 - y0)) * (h - padT - padB); }
+    var out = '<svg viewBox="0 0 ' + w + ' ' + h + '" class="chart-svg" role="img" aria-label="Scatter of log market cap against log TVL for live-token protocols">';
+    for (var gx = x0; gx <= x1; gx += 1) {
+      out += '<line x1="' + X(gx) + '" y1="' + padT + '" x2="' + X(gx) + '" y2="' + (h - padB) + '" class="chart-grid"/>' +
+        '<text x="' + X(gx) + '" y="' + (h - padB + 18) + '" class="chart-tick" text-anchor="middle">10^' + gx + '</text>';
+    }
+    for (var gy = y0; gy <= y1; gy += 1) {
+      out += '<line x1="' + padL + '" y1="' + Y(gy) + '" x2="' + (w - padR) + '" y2="' + Y(gy) + '" class="chart-grid"/>' +
+        '<text x="' + (padL - 8) + '" y="' + (Y(gy) + 4) + '" class="chart-tick" text-anchor="end">10^' + gy + '</text>';
+    }
+    out += '<line x1="' + X(chart.fit_line[0].log_tvl) + '" y1="' + Y(chart.fit_line[0].log_mcap) +
+      '" x2="' + X(chart.fit_line[1].log_tvl) + '" y2="' + Y(chart.fit_line[1].log_mcap) + '" class="chart-fit"/>';
+    chart.points.forEach(function (p) {
+      out += '<circle cx="' + X(p.log_tvl).toFixed(1) + '" cy="' + Y(p.log_mcap).toFixed(1) + '" r="3" class="chart-dot"/>';
+    });
+    out += '<text x="' + (w / 2) + '" y="' + (h - 4) + '" class="chart-axis" text-anchor="middle">TVL (USD, log scale)</text>' +
+      '<text x="14" y="' + (h / 2) + '" class="chart-axis" text-anchor="middle" transform="rotate(-90 14 ' + (h / 2) + ')">Market cap (USD, log scale)</text></svg>';
+    return out;
+  }
+
+  function residualSvg() {
+    var bins = RADAR.chart.residual_bins;
+    var w = 560, h = 340, padL = 40, padR = 14, padT = 14, padB = 42;
+    var maxCount = Math.max.apply(null, bins.map(function (b) { return b.count; }));
+    var bw = (w - padL - padR) / bins.length;
+    var out = '<svg viewBox="0 0 ' + w + ' ' + h + '" class="chart-svg" role="img" aria-label="Histogram of out-of-fold log residuals">';
+    bins.forEach(function (bin, i) {
+      var bh = (bin.count / maxCount) * (h - padT - padB);
+      var x = padL + i * bw;
+      out += '<rect x="' + (x + 1).toFixed(1) + '" y="' + (h - padB - bh).toFixed(1) + '" width="' + (bw - 2).toFixed(1) +
+        '" height="' + bh.toFixed(1) + '" class="chart-bar"/>' +
+        '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (h - padB - bh - 5).toFixed(1) + '" class="chart-tick" text-anchor="middle">' + bin.count + '</text>';
+      if (bin.low % 1 === 0) {
+        out += '<text x="' + x.toFixed(1) + '" y="' + (h - padB + 18) + '" class="chart-tick" text-anchor="middle">' + bin.low + '</text>';
+      }
+    });
+    var zeroX = padL + ((0 - bins[0].low) / (bins[bins.length - 1].high - bins[0].low)) * (w - padL - padR);
+    out += '<line x1="' + zeroX + '" y1="' + padT + '" x2="' + zeroX + '" y2="' + (h - padB) + '" class="chart-zero"/>' +
+      '<text x="' + (w / 2) + '" y="' + (h - 4) + '" class="chart-axis" text-anchor="middle">Log residual, actual / predicted (out-of-fold)</text></svg>';
+    return out;
+  }
+
   // ------------------------------------------------------------ model card
 
   function renderModelCard() {
@@ -124,7 +180,7 @@
     var blend = null;
     var radar2 = null;
     v.entries.forEach(function (entry) {
-      if (entry.name.indexOf('radar-4 blend') === 0) blend = entry;
+      if (entry.name.indexOf('radar-5 blend') === 0) blend = entry;
       if (entry.name.indexOf('radar-2') === 0) radar2 = entry;
     });
     var formula =
@@ -144,13 +200,13 @@
     $('model-card').innerHTML =
       '<h2>How implied value is computed</h2>' +
       '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked. ' +
-      'radar-4 blends two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
+      'radar-5 keeps the radar-4 blend of two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
       ' live-token protocols (market cap grows sublinearly with TVL, slope ' + RADAR.size_curve.slope.toFixed(2) +
       ', plus a shrunk per-category residual), and the category-multiple model, whose multiples are shrunk toward the global median of ' +
       GLOBAL_MEDIAN.toFixed(3) + ' by sample size. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
       '<pre class="formula">' + escapeHtml(formula) + '</pre>' +
       '<h3 id="validation">Does it work? Cross-validation on live tokens</h3>' +
-      '<p>' + escapeHtml(v.method) + ' radar-4 cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
+      '<p>' + escapeHtml(v.method) + ' The blend cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
       ' (radar-2) to ' + blend.log_rmse.toFixed(3) + ' and lifts Spearman rank correlation from ' +
       radar2.spearman.toFixed(3) + ' to ' + blend.spearman.toFixed(3) +
       '. The pure size curve scores slightly better still (log RMSE 2.095, Spearman 0.428 against the blend\u2019s 2.120 and 0.408), but without its category residual it is monotone in TVL and would rank this board exactly as a TVL sort does. The 85/15 blend keeps the category, growth, chain and maturity signals the board is read by, at that measured cost. ' +
@@ -158,7 +214,7 @@
       ' to \u00d7' + v.band_high_factor.toFixed(2) + '), because a point estimate without its error is a promise, not a model.</p>' +
       '<table class="multiple-table"><thead><tr><th>Model</th><th class="num">log RMSE</th><th class="num">log MAE</th><th class="num">Median APE</th><th class="num">log R\u00b2</th><th class="num">Spearman</th></tr></thead><tbody>' +
       v.entries.map(function (entry) {
-        var strong = entry.name.indexOf('radar-4 blend') === 0;
+        var strong = entry.name.indexOf('radar-5 blend') === 0;
         return '<tr' + (strong ? ' class="row-strong"' : '') + '><td>' + escapeHtml(entry.name) + '</td>' +
           '<td class="num">' + entry.log_rmse.toFixed(3) + '</td>' +
           '<td class="num">' + entry.log_mae.toFixed(3) + '</td>' +
@@ -196,17 +252,53 @@
       ', multiple model against TVL ' + RADAR.ranking_check.multiple_vs_tvl_spearman.toFixed(3) + ', board against size curve ' +
       RADAR.ranking_check.board_vs_size_curve_spearman.toFixed(3) + '; ' + RADAR.ranking_check.top20_overlap_with_tvl +
       ' of the top 20 are also top-20 by TVL. Size dominates because market cap really does grow with TVL; the residual and multiple leg decide the rows TVL alone would misorder.</p>' +
+      '<h3 id="charts">The size relationship and its error, pictured</h3>' +
+      '<p>' + escapeHtml(RADAR.chart.note) + '</p>' +
+      '<div class="chart-row"><figure class="chart-fig">' + scatterSvg() +
+      '<figcaption>Live-token protocols: market cap against TVL, Huber size curve fitted through them.</figcaption></figure>' +
+      '<figure class="chart-fig">' + residualSvg() +
+      '<figcaption>Out-of-fold log residuals of the blend. Wide is honest: that spread is the band on every row.</figcaption></figure></div>' +
+      '<h3 id="peer-odds">Peer odds: which pre-token protocols resemble launched peers?</h3>' +
+      '<p>' + escapeHtml(RADAR.peer_odds.method) + ' On ' + RADAR.peer_odds.protocols + ' protocols (' +
+      RADAR.peer_odds.with_token + ' with a token, ' + RADAR.peer_odds.pre_token + ' pre-token) the out-of-fold AUC is ' +
+      RADAR.peer_odds.cv_auc.toFixed(3) + ', against ' + RADAR.peer_odds.tvl_only_auc.toFixed(3) +
+      ' for TVL alone and ' + RADAR.peer_odds.category_only_auc.toFixed(3) + ' for the category token rate alone. ' +
+      'Brier score ' + RADAR.peer_odds.brier.toFixed(3) + ' against ' + RADAR.peer_odds.base_rate_brier.toFixed(3) +
+      ' for predicting the base rate for everyone. Negative control: ' + escapeHtml(RADAR.peer_odds.negative_control.note) +
+      ' Shuffled-label AUC over ' + RADAR.peer_odds.negative_control.shuffles + ' refits: mean ' +
+      RADAR.peer_odds.negative_control.mean_auc.toFixed(3) + ', sd ' + RADAR.peer_odds.negative_control.sd_auc.toFixed(3) +
+      ', range ' + RADAR.peer_odds.negative_control.min_auc.toFixed(3) + ' to ' +
+      RADAR.peer_odds.negative_control.max_auc.toFixed(3) + '.</p>' +
+      '<p>' + escapeHtml(RADAR.peer_odds.caveat) + '</p>' +
+      '<table class="multiple-table"><thead><tr><th>Feature (standardised)</th><th class="num">Weight</th></tr></thead><tbody>' +
+      RADAR.peer_odds.coefficients.map(function (entry) {
+        return '<tr><td>' + escapeHtml(entry.feature) + '</td><td class="num">' + entry.weight.toFixed(3) + '</td></tr>';
+      }).join('') +
+      '</tbody></table>' +
+      '<table class="multiple-table"><thead><tr><th>Calibration decile (out-of-fold)</th><th class="num">Mean predicted</th><th class="num">Actual token rate</th><th class="num">Protocols</th></tr></thead><tbody>' +
+      RADAR.peer_odds.calibration.map(function (entry) {
+        return '<tr><td>Decile ' + entry.bin + '</td><td class="num">' + entry.mean_predicted.toFixed(3) +
+          '</td><td class="num">' + entry.actual_rate.toFixed(3) + '</td><td class="num">' + entry.count + '</td></tr>';
+      }).join('') +
+      '</tbody></table>' +
       '<h3>Farm economics, with the assumptions showing</h3>' +
       '<p>Each farm plan is priced, not just listed. Assumed: an airdrop pool worth ' +
       Math.round(RADAR.farm_assumptions.pool_share * 100) + '% of implied value, half split evenly across eligible wallets ' +
       '(estimated as TVL over an assumed $' + RADAR.farm_assumptions.average_wallet_balance_usd.toLocaleString('en-US') +
-      ' average balance) and half pro rata to capital; launch probability ' +
-      Math.round(RADAR.farm_assumptions.launch_probability_watchlist * 100) + '% for watchlist or large protocols, ' +
-      Math.round(RADAR.farm_assumptions.launch_probability_mid * 100) + '% mid-size, ' +
-      Math.round(RADAR.farm_assumptions.launch_probability_early * 100) + '% early; capital costs ' +
+      ' average balance) and half pro rata to capital; launch propensity is the row\u2019s out-of-fold peer odds above, ' +
+      'not a tier guess; capital costs ' +
       Math.round(RADAR.farm_assumptions.capital_cost_annual * 100) + '% a year while it sits. ' +
-      'Expected value minus gas and capital cost gives the verdict on every row \u2014 including the rows where the honest answer is that the farm does not pay for its gas. ' +
-      'Sensitivity bounds halve and double the pool share and scale the probability.</p>' +
+      'Hands-on effort is the plan\u2019s own step timings: ' + RADAR.farm_assumptions.setup_minutes +
+      ' minutes once plus ' + RADAR.farm_assumptions.weekly_minutes + ' minutes a week, and every row reports net expected value per hands-on hour beside the verdict. ' +
+      'Expected value minus gas and capital cost gives the verdict on every row \u2014 including the rows where the honest answer is that the farm does not pay for its gas.</p>' +
+      '<table class="multiple-table"><thead><tr><th>Sensitivity: one lever moved, others held</th><th class="num">Positive</th><th class="num">Marginal</th><th class="num">Negative</th><th class="num">Verdicts flipped</th></tr></thead><tbody>' +
+      RADAR.sensitivity.map(function (entry) {
+        return '<tr><td>' + escapeHtml(entry.scenario) + '</td><td class="num">' + entry.positive +
+          '</td><td class="num">' + entry.marginal + '</td><td class="num">' + entry.negative +
+          '</td><td class="num">' + entry.verdict_flips + '</td></tr>';
+      }).join('') +
+      '</tbody></table>' +
+      '<p>Each row also carries its own flip points in board.json and the detail drawer: the peer odds, airdrop-pool share and gas multiplier at which its net expected value crosses zero.</p>' +
       '<p class="exclusion-note">' + escapeHtml(note) + '</p>';
   }
 
@@ -512,6 +604,7 @@
         '<th class="cell-num sortable" data-sort="implied">Implied value<span class="sort-arrow">' +
         impliedArrow +
         '</span></th>' +
+        '<th class="cell-num">Peer odds</th>' +
         '<th>Token</th></tr>';
     } else {
       boardHead.innerHTML =
@@ -568,6 +661,7 @@
             '%"></span></span><span class="implied-value">' +
             money(row.implied_value_usd) +
             '</span></span></td>' +
+            '<td class="cell-num">' + Math.round(row.peer_odds * 100) + '%</td>' +
             '<td class="token-cell"><span class="dot">\u25cf</span>no token</td>' +
             '</tr>'
           );
@@ -606,7 +700,7 @@
     }
     if (rows.length === 0) {
       boardBody.innerHTML =
-        '<tr class="empty-row"><td colspan="7">No protocols match these filters.</td></tr>';
+        '<tr class="empty-row"><td colspan="8">No protocols match these filters.</td></tr>';
     }
     boardBody.querySelectorAll('tr[data-slug]').forEach(function (tr) {
       tr.addEventListener('click', function () {
@@ -690,12 +784,17 @@
         '<dl class="model-rows">' +
         modelRow('Capital / hold', money(row.farm.capital_usd) + ' / ' + row.farm.hold_days + ' days') +
         modelRow('Gas over the hold', '$' + row.farm.gas_total_usd.toFixed(2)) +
-        modelRow('Launch probability (assumed)', Math.round(row.farm.launch_probability * 100) + '%') +
+        modelRow('Peer odds (out-of-fold)', Math.round(row.peer_odds * 100) + '%') +
         modelRow('Airdrop if it launches', money(row.farm.airdrop_if_launch_usd)) +
         modelRow('Expected value', '$' + row.farm.expected_value_usd.toFixed(2)) +
         modelRow('Total cost (gas + capital)', '$' + row.farm.total_cost_usd.toFixed(2)) +
         modelRow('Net expected value', '$' + row.farm.net_usd.toFixed(2), true) +
         modelRow('Sensitivity (low \u2013 high)', '$' + row.farm.net_low_usd.toFixed(2) + ' \u2013 $' + row.farm.net_high_usd.toFixed(2)) +
+        modelRow('Hands-on effort (assumed)', row.farm.effort_hours.toFixed(2) + ' h') +
+        modelRow('Net per hands-on hour', '$' + row.farm.net_per_hour_usd.toFixed(2), true) +
+        modelRow('Flip point: peer odds needed', row.farm.breakeven_probability === null ? 'n/a' : Math.round(row.farm.breakeven_probability * 100) + '%') +
+        modelRow('Flip point: pool share needed', row.farm.breakeven_pool_share === null ? 'n/a' : (row.farm.breakeven_pool_share * 100).toFixed(1) + '% of implied') +
+        modelRow('Flip point: gas multiplier', row.farm.breakeven_gas_multiplier === null ? 'loses even at free gas' : 'x' + row.farm.breakeven_gas_multiplier.toFixed(2)) +
         modelRow('Verdict', row.farm.verdict) +
         '</dl>' +
         '<h3>Farm plan</h3>' +
@@ -792,7 +891,7 @@
   // Deep link into the evidence: ?view=validation or ?view=provenance
   // scrolls the model card section into frame after it renders.
   var viewTarget = params.get('view');
-  if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model') {
+  if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model' || viewTarget === 'charts' || viewTarget === 'peer-odds') {
     var targetEl = document.getElementById(viewTarget === 'model' ? 'model-card' : viewTarget);
     if (targetEl) targetEl.scrollIntoView();
   }

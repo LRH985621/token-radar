@@ -423,3 +423,17 @@ th.sortable .sort-arrow { color: var(--gold); margin-left: 4px; }
   .intro-text h1 { font-size: 27px; }
 }
 .multiple-table tr.row-strong td { font-weight: 700; color: var(--ink); }
+
+/* ---- charts ---- */
+
+.chart-row { display: flex; gap: 20px; flex-wrap: wrap; margin: 0 0 8px; }
+.chart-fig { flex: 1 1 420px; min-width: 0; margin: 0; }
+.chart-fig figcaption { color: var(--ink-dim); font-size: 13.5px; margin-top: 8px; }
+.chart-svg { width: 100%; height: auto; display: block; background: var(--page-bg); border: 1px solid var(--panel-line); border-radius: 8px; }
+.chart-grid { stroke: var(--panel-line); stroke-width: 1; }
+.chart-fit { stroke: var(--gold); stroke-width: 2.5; }
+.chart-dot { fill: var(--gold-soft); opacity: 0.75; }
+.chart-bar { fill: var(--gold); opacity: 0.85; }
+.chart-zero { stroke: var(--red); stroke-width: 1.5; stroke-dasharray: 4 3; }
+.chart-tick { fill: var(--ink-faint); font-size: 11px; }
+.chart-axis { fill: var(--ink-dim); font-size: 12.5px; }
