@@ -1,11 +1,3 @@
-// Token Radar dashboard.
-//
-// Reads the payload main.ts wrote next to this dashboard (window.RADAR) and
-// renders the board: the ranked pre-token protocols, the live-token set
-// aside, and the model card that explains how every number was computed.
-// The detail drawer recomputes a row from its raw figures, so the page
-// itself checks the dossier's arithmetic, and it rebuilds the farm plan
-// from the row's category, TVL, first chain and age.
 
 (function () {
   'use strict';
@@ -15,7 +7,6 @@
 
   var GLOBAL_MEDIAN = RADAR.global_multiple;
 
-  // ------------------------------------------------------------ formatting
 
   function money(value) {
     if (value === null || value === undefined) return 'n/a';
@@ -49,7 +40,6 @@
     return row.category + ' on ' + shown;
   }
 
-  // ------------------------------------------------------------ state
 
   var state = {
     view: 'pre',
@@ -62,7 +52,6 @@
     selected: null,
   };
 
-  // ------------------------------------------------------------ elements
 
   function $(id) {
     return document.getElementById(id);
@@ -82,7 +71,6 @@
   var drawerKicker = $('drawer-kicker');
   var drawerBody = $('drawer-body');
 
-  // ------------------------------------------------------------ header, stats
 
   $('snapshot-meta').innerHTML =
     '<span>Snapshot ' +
@@ -117,11 +105,6 @@
     })
     .join('');
 
-  // ------------------------------------------------------------ charts
-  //
-  // Hand-written SVG, no library: the live-token scatter with the fitted
-  // size curve, and the out-of-fold residual histogram. Both read only the
-  // payload, so the pictures re-derive from the snapshot like the tables.
 
   function scatterSvg() {
     var chart = RADAR.chart;
@@ -173,7 +156,29 @@
     return out;
   }
 
-  // ------------------------------------------------------------ model card
+  function calibrationSvg() {
+    var w = 560, h = 340, padL = 52, padR = 14, padT = 14, padB = 42;
+    function X(v) { return padL + v * (w - padL - padR); }
+    function Y(v) { return h - padB - v * (h - padT - padB); }
+    var out = '<svg viewBox="0 0 ' + w + ' ' + h + '" class="chart-svg" role="img" aria-label="Calibration: actual token rate against mean predicted peer odds">';
+    [0, 0.25, 0.5, 0.75, 1].forEach(function (g) {
+      out += '<line x1="' + X(g) + '" y1="' + padT + '" x2="' + X(g) + '" y2="' + (h - padB) + '" class="chart-grid"/>' +
+        '<line x1="' + padL + '" y1="' + Y(g) + '" x2="' + (w - padR) + '" y2="' + Y(g) + '" class="chart-grid"/>' +
+        '<text x="' + X(g) + '" y="' + (h - padB + 18) + '" class="chart-tick" text-anchor="middle">' + g.toFixed(2) + '</text>' +
+        '<text x="' + (padL - 8) + '" y="' + (Y(g) + 4) + '" class="chart-tick" text-anchor="end">' + g.toFixed(2) + '</text>';
+    });
+    out += '<line x1="' + X(0) + '" y1="' + Y(0) + '" x2="' + X(1) + '" y2="' + Y(1) + '" class="chart-zero"/>';
+    RADAR.peer_odds.calibration.forEach(function (b) {
+      out += '<circle cx="' + X(b.mean_predicted).toFixed(1) + '" cy="' + Y(b.actual_rate).toFixed(1) + '" r="5" class="chart-dot"/>';
+    });
+    RADAR.backtest.peer_calibration.forEach(function (b) {
+      out += '<circle cx="' + X(b.mean_predicted).toFixed(1) + '" cy="' + Y(b.actual_rate).toFixed(1) + '" r="5" fill="none" stroke="#f0645a" stroke-width="2"/>';
+    });
+    out += '<text x="' + (w / 2) + '" y="' + (h - 4) + '" class="chart-axis" text-anchor="middle">Mean predicted peer odds</text>' +
+      '<text x="14" y="' + (h / 2) + '" class="chart-axis" text-anchor="middle" transform="rotate(-90 14 ' + (h / 2) + ')">Actual token rate</text></svg>';
+    return out;
+  }
+
 
   function renderModelCard() {
     var v = RADAR.validation;
@@ -200,7 +205,7 @@
     $('model-card').innerHTML =
       '<h2>How implied value is computed</h2>' +
       '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked. ' +
-      'radar-5 keeps the radar-4 blend of two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
+      'radar-7 keeps the radar-5 scoring (the radar-4 blend of two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
       ' live-token protocols (market cap grows sublinearly with TVL, slope ' + RADAR.size_curve.slope.toFixed(2) +
       ', plus a shrunk per-category residual), and the category-multiple model, whose multiples are shrunk toward the global median of ' +
       GLOBAL_MEDIAN.toFixed(3) + ' by sample size. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
@@ -223,6 +228,20 @@
           '<td class="num">' + entry.spearman.toFixed(3) + '</td></tr>';
       }).join('') +
       '</tbody></table>' +
+      '<h3 id="backtest">Temporal backtest: older protocols train, younger are tested</h3>' +
+      '<p>' + escapeHtml(RADAR.backtest.method) + ' Cutoff age ' + RADAR.backtest.cutoff_age_days +
+      ' days: ' + RADAR.backtest.train_protocols + ' older protocols train, ' + RADAR.backtest.test_protocols +
+      ' younger are tested (' + RADAR.backtest.unknown_age_excluded + ' with no listing date excluded from this check only). ' +
+      'Value model on ' + RADAR.backtest.value_test_live + ' younger live-token protocols (trained on ' +
+      RADAR.backtest.value_train_live + ' older): log RMSE ' + RADAR.backtest.value.log_rmse.toFixed(3) +
+      ' and Spearman ' + RADAR.backtest.value.spearman.toFixed(3) + ', against ' +
+      RADAR.backtest.value_global_only.log_rmse.toFixed(3) + ' / ' + RADAR.backtest.value_global_only.spearman.toFixed(3) +
+      ' for the global multiple alone and ' + blend.log_rmse.toFixed(3) + ' / ' + blend.spearman.toFixed(3) +
+      ' in random-fold cross-validation. Peer odds on the younger cohort: AUC ' + RADAR.backtest.peer_auc.toFixed(3) +
+      ' (cross-validation ' + RADAR.peer_odds.cv_auc.toFixed(3) + '), Brier ' + RADAR.backtest.peer_brier.toFixed(3) +
+      ' against ' + RADAR.backtest.peer_base_rate_brier.toFixed(3) + ' for the cohort base rate. ' +
+      'Plainly: the ranking signal survives the cohort shift and still beats the baselines, but it weakens, and the odds under-predict younger protocols (calibration chart below), so read them as a ranking, not a calibrated probability across cohorts. ' +
+      escapeHtml(RADAR.backtest.note) + '</p>' +
       '<h3>Category multiples from the live market</h3>' +
       '<p>Raw medians from thin categories priced worse than the global median in validation, so each multiple is shrunk toward it with weight n / (n + 8) in log space. Categories with fewer than 3 live protocols use the global median.</p>' +
       '<table class="multiple-table"><thead><tr><th>Category</th><th class="num">Live n</th><th class="num">Raw median</th><th class="num">Shrink weight n/(n+8)</th><th class="num">Shrunk multiple</th><th>Source</th></tr></thead><tbody>' +
@@ -275,12 +294,8 @@
         return '<tr><td>' + escapeHtml(entry.feature) + '</td><td class="num">' + entry.weight.toFixed(3) + '</td></tr>';
       }).join('') +
       '</tbody></table>' +
-      '<table class="multiple-table"><thead><tr><th>Calibration decile (out-of-fold)</th><th class="num">Mean predicted</th><th class="num">Actual token rate</th><th class="num">Protocols</th></tr></thead><tbody>' +
-      RADAR.peer_odds.calibration.map(function (entry) {
-        return '<tr><td>Decile ' + entry.bin + '</td><td class="num">' + entry.mean_predicted.toFixed(3) +
-          '</td><td class="num">' + entry.actual_rate.toFixed(3) + '</td><td class="num">' + entry.count + '</td></tr>';
-      }).join('') +
-      '</tbody></table>' +
+      '<div class="chart-row"><figure class="chart-fig">' + calibrationSvg() +
+      '<figcaption>Calibration, actual token rate against mean predicted odds: gold dots are the ten out-of-fold deciles, red rings the five temporal-backtest quintiles, dashed line is perfect calibration. Out-of-fold the odds track the diagonal; across cohorts they rank but under-predict, because younger protocols carry tokens less often than the older cohort the model trained on.</figcaption></figure></div>' +
       '<h3>Farm economics, with the assumptions showing</h3>' +
       '<p>Each farm plan is priced, not just listed. Assumed: an airdrop pool worth ' +
       Math.round(RADAR.farm_assumptions.pool_share * 100) + '% of implied value, half split evenly across eligible wallets ' +
@@ -302,10 +317,6 @@
       '<p class="exclusion-note">' + escapeHtml(note) + '</p>';
   }
 
-  // ------------------------------------------------------------ farm plan
-  //
-  // Rebuilt here from the row alone, the same way the dossier's board.json
-  // builds it. If the two ever disagree, the drawer shows it.
 
   var FARM_BY_CATEGORY = {
     'Basis Trading': {
@@ -504,7 +515,6 @@
     ];
   }
 
-  // ------------------------------------------------------------ recompute
 
   function recomputeImplied(row) {
     var growthPct = Math.max(-80, Math.min(200, row.change_7d === null ? 0 : row.change_7d));
@@ -519,7 +529,6 @@
     return Math.round(Math.exp(0.85 * Math.log(sizeCurve) + 0.15 * Math.log(multipleModel)));
   }
 
-  // ------------------------------------------------------------ filtering
 
   function visibleRows() {
     var source = state.view === 'pre' ? RADAR.rows : RADAR.live;
@@ -579,7 +588,6 @@
         .join('');
   }
 
-  // ------------------------------------------------------------ table
 
   function pctCell(value) {
     if (value === null || value === undefined) return '<span class="pct-flat">n/a</span>';
@@ -709,7 +717,6 @@
     });
   }
 
-  // ------------------------------------------------------------ drawer
 
   function modelRow(label, value, strong) {
     return (
@@ -843,7 +850,6 @@
 
   $('drawer-close').addEventListener('click', closeDrawer);
 
-  // ------------------------------------------------------------ controls
 
   searchBox.addEventListener('input', function () {
     state.search = searchBox.value;
@@ -876,7 +882,81 @@
     setView('live');
   });
 
-  // ------------------------------------------------------------ deep links
+  var SIM_RISK = {
+    conservative: { odds: 0.5, cap: 0.15, marginal: false },
+    balanced: { odds: 0.35, cap: 0.4, marginal: false },
+    aggressive: { odds: 0.2, cap: 0.6, marginal: true },
+  };
+  function simNet(row, x, mode) {
+    if (x <= 0) return 0;
+    var f = row.farm;
+    var air = f.airdrop_if_launch_usd * Math.sqrt(x / f.capital_usd);
+    var cost = f.gas_total_usd + (0.05 * f.hold_days * x) / 365;
+    if (mode === 'bear') return row.peer_odds * 0.5 * air * 0.5 - cost;
+    if (mode === 'bull') return Math.min(row.peer_odds * 1.5, 0.8) * air * 2 - cost;
+    return row.peer_odds * air - cost;
+  }
+  function renderSimulator() {
+    var budget = Math.max(50, Number($('sim-budget').value) || 1000);
+    var hours = Math.max(0.5, Number($('sim-hours').value) || 2);
+    var risk = SIM_RISK[$('sim-risk').value] || SIM_RISK.balanced;
+    var eligible = RADAR.rows.filter(function (row) {
+      return (row.farm.verdict === 'positive' || (risk.marginal && row.farm.verdict === 'marginal')) &&
+        row.peer_odds >= risk.odds && row.farm.net_per_hour_usd > 0;
+    });
+    var alloc = {};
+    var effortLeft = hours * 8;
+    var spent = 0;
+    while (spent + 10 <= budget) {
+      var best = null, bestGain = 0;
+      eligible.forEach(function (row) {
+        var cur = alloc[row.slug] || 0;
+        if (cur + 10 > risk.cap * budget) return;
+        if (cur === 0 && row.farm.effort_hours > effortLeft) return;
+        var gain = simNet(row, cur + 10) - simNet(row, cur);
+        if (gain > bestGain) { bestGain = gain; best = row; }
+      });
+      if (!best) break;
+      if (!alloc[best.slug]) effortLeft -= best.farm.effort_hours;
+      alloc[best.slug] = (alloc[best.slug] || 0) + 10;
+      spent += 10;
+    }
+    var picks = eligible.filter(function (row) { return alloc[row.slug]; })
+      .map(function (row) { return { row: row, x: alloc[row.slug] }; })
+      .sort(function (a, b) { return b.x - a.x; });
+    function total(mode) {
+      return picks.reduce(function (sum, p) { return sum + simNet(p.row, p.x, mode); }, 0);
+    }
+    var effort = picks.reduce(function (sum, p) { return sum + p.row.farm.effort_hours; }, 0);
+    var byHour = eligible.slice().sort(function (a, b) { return b.farm.net_per_hour_usd - a.farm.net_per_hour_usd; });
+    var allIn = byHour.length ? simNet(byHour[0], budget) : 0;
+    var equal10 = byHour.slice(0, 10).reduce(function (sum, row) { return sum + simNet(row, budget / 10); }, 0);
+    $('sim-note').textContent =
+      'Greedy marginal allocation in $10 steps over ' + eligible.length + ' eligible rows (peer odds at least ' +
+      Math.round(risk.odds * 100) + '%, per-protocol cap ' + Math.round(risk.cap * 100) + '% of budget' +
+      (risk.marginal ? ', marginal rows allowed' : ', positive verdicts only') +
+      '). Assumed: airdrop scales with the square root of capital against the plan tier (diminishing returns), gas fixed per plan, capital 5% a year, hands-on effort inside an 8-week campaign at your hours per week. Bear halves odds and pool, bull scales odds x1.5 (capped 80%) and doubles the pool, as on every row.';
+    $('sim-out').innerHTML =
+      '<div class="sim-summary">' +
+      '<div><span>Allocated</span><strong>' + money(spent) + ' / ' + money(budget) + '</strong></div>' +
+      '<div><span>Net expected value</span><strong>$' + Math.round(total()).toLocaleString('en-US') + '</strong></div>' +
+      '<div><span>Bear - bull</span><strong>' + '$' + Math.round(total('bear')).toLocaleString('en-US') + ' - $' + Math.round(total('bull')).toLocaleString('en-US') + '</strong></div>' +
+      '<div><span>Hands-on / EV per hour</span><strong>' + effort.toFixed(1) + 'h / ' + money(effort ? total() / effort : 0) + '</strong></div>' +
+      '<div><span>All-in best row / equal top 10</span><strong>' + '$' + Math.round(allIn).toLocaleString('en-US') + ' / $' + Math.round(equal10).toLocaleString('en-US') + '</strong></div></div>' +
+      '<table class="multiple-table"><thead><tr><th>Protocol</th><th class="num">Allocation</th><th class="num">Peer odds</th><th class="num">Effort</th><th class="num">Net EV</th></tr></thead><tbody>' +
+      picks.slice(0, 12).map(function (p) {
+        return '<tr><td>' + escapeHtml(p.row.name) + '</td><td class="num">' + money(p.x) +
+          '</td><td class="num">' + Math.round(p.row.peer_odds * 100) + '%</td><td class="num">' +
+          p.row.farm.effort_hours.toFixed(1) + 'h</td><td class="num">' + money(simNet(p.row, p.x)) + '</td></tr>';
+      }).join('') +
+      (picks.length > 12 ? '<tr><td colspan="5">+ ' + (picks.length - 12) + ' smaller positions</td></tr>' : '') +
+      '</tbody></table>';
+  }
+  ['sim-budget', 'sim-hours', 'sim-risk'].forEach(function (id) {
+    $(id).addEventListener('input', renderSimulator);
+    $(id).addEventListener('change', renderSimulator);
+  });
+
 
   var params = new URLSearchParams(window.location.search);
   if (params.get('watchlist') === '1') {
@@ -885,13 +965,12 @@
   }
 
   renderModelCard();
+  renderSimulator();
   fillOptions();
   renderBoard();
   if (params.get('row')) openDrawer(params.get('row'));
-  // Deep link into the evidence: ?view=validation or ?view=provenance
-  // scrolls the model card section into frame after it renders.
   var viewTarget = params.get('view');
-  if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model' || viewTarget === 'charts' || viewTarget === 'peer-odds') {
+  if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model' || viewTarget === 'charts' || viewTarget === 'peer-odds' || viewTarget === 'backtest' || viewTarget === 'simulator') {
     var targetEl = document.getElementById(viewTarget === 'model' ? 'model-card' : viewTarget);
     if (targetEl) targetEl.scrollIntoView();
   }
