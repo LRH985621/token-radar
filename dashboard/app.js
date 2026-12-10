@@ -1,3 +1,11 @@
+// Token Radar dashboard.
+//
+// Reads the payload main.ts wrote next to this dashboard (window.RADAR) and
+// renders the board: the ranked pre-token protocols, the live-token set
+// aside, and the model card that explains how every number was computed.
+// The detail drawer recomputes a row from its raw figures, so the page
+// itself checks the dossier's arithmetic, and it rebuilds the farm plan
+// from the row's category, TVL, first chain and age.
 
 (function () {
   'use strict';
@@ -7,6 +15,7 @@
 
   var GLOBAL_MEDIAN = RADAR.global_multiple;
 
+  // ------------------------------------------------------------ formatting
 
   function money(value) {
     if (value === null || value === undefined) return 'n/a';
@@ -40,6 +49,7 @@
     return row.category + ' on ' + shown;
   }
 
+  // ------------------------------------------------------------ state
 
   var state = {
     view: 'pre',
@@ -52,6 +62,7 @@
     selected: null,
   };
 
+  // ------------------------------------------------------------ elements
 
   function $(id) {
     return document.getElementById(id);
@@ -71,6 +82,7 @@
   var drawerKicker = $('drawer-kicker');
   var drawerBody = $('drawer-body');
 
+  // ------------------------------------------------------------ header, stats
 
   $('snapshot-meta').innerHTML =
     '<span>Snapshot ' +
@@ -79,85 +91,37 @@
     escapeHtml(RADAR.model_version) +
     ' model</span>';
 
-  $('board-title').textContent = 'Which pre-token protocols are worth farming?';
+  $('board-title').textContent =
+    RADAR.watchlist_size + ' watchlist protocols, ranked by implied value';
+
+  var floorM = Math.round(RADAR.floor_usd / 1e6);
   $('board-intro').textContent =
-    RADAR.board_size + ' launch candidates ranked by implied value \u2014 priced from ' +
-    RADAR.size_curve.live_count + ' live-token peers, cross-validated, with a farm verdict on every row.';
+    'The watchlist is the floor: every protocol with at least $' +
+    floorM +
+    'M of TVL and no token on record. The early radar adds ' +
+    RADAR.early_size +
+    ' launch candidates below that floor, and ' +
+    RADAR.excluded_total +
+    ' wrapped, staked or bridged products are kept out: a token that already trades cannot launch. Implied value is a model, not a promise.';
 
-  var farmPositive = RADAR.rows.filter(function (r) { return r.farm.verdict === 'positive'; }).length;
-  var blendEntry = RADAR.validation.entries.filter(function (e) { return e.name.indexOf('radar-5 blend') === 0; })[0];
-  var kpis = [
-    [String(RADAR.board_size), 'candidates scored'],
-    [RADAR.watchlist_size + '/' + RADAR.watchlist_size, 'watchlist covered'],
-    [RADAR.peer_odds.cv_auc.toFixed(3), 'peer-odds AUC (CV)'],
-    [blendEntry.log_rmse.toFixed(3), 'value log RMSE (CV)'],
-    [String(farmPositive), 'farm-positive rows'],
+  var stats = [
+    ['Watchlist covered', RADAR.watchlist_size + ' / ' + RADAR.watchlist_size],
+    ['Launch candidates scored', String(RADAR.board_size)],
+    ['Early rows below the floor', String(RADAR.early_size)],
+    ['Wrapped or staked kept out', String(RADAR.excluded_total)],
+    ['Live-token protocols set aside', String(RADAR.live_size)],
   ];
-  $('kpi-strip').innerHTML = kpis.map(function (k) {
-    return '<div class="kpi"><b>' + k[0] + '</b><span>' + k[1] + '</span></div>';
-  }).join('');
+  $('stat-list').innerHTML = stats
+    .map(function (pair) {
+      return '<div><dt>' + escapeHtml(pair[0]) + '</dt><dd>' + escapeHtml(pair[1]) + '</dd></div>';
+    })
+    .join('');
 
-  function oppMap() {
-    var w = 720, h = 296, padL = 58, padR = 16, padT = 16, padB = 40;
-    var logs = RADAR.rows.map(function (r) { return Math.log10(r.implied_value_usd); });
-    var y0 = Math.floor(Math.min.apply(null, logs)), y1 = Math.ceil(Math.max.apply(null, logs));
-    function X(v) { return padL + v * (w - padL - padR); }
-    function Y(v) { return h - padB - ((v - y0) / (y1 - y0)) * (h - padT - padB); }
-    var colors = { positive: '#34c77b', marginal: '#f0b429', negative: '#f0645a' };
-    var out = '<svg viewBox="0 0 ' + w + ' ' + h + '" class="chart-svg" role="img" aria-label="Opportunity map: peer odds against implied value">';
-    for (var gx = 0; gx <= 1.001; gx += 0.25) {
-      out += '<line x1="' + X(gx) + '" y1="' + padT + '" x2="' + X(gx) + '" y2="' + (h - padB) + '" class="chart-grid"/>' +
-        '<text x="' + X(gx) + '" y="' + (h - padB + 18) + '" class="chart-tick" text-anchor="middle">' + Math.round(gx * 100) + '%</text>';
-    }
-    for (var gy = y0; gy <= y1; gy += 1) {
-      out += '<line x1="' + padL + '" y1="' + Y(gy) + '" x2="' + (w - padR) + '" y2="' + Y(gy) + '" class="chart-grid"/>' +
-        '<text x="' + (padL - 8) + '" y="' + (Y(gy) + 4) + '" class="chart-tick" text-anchor="end">$' + (gy >= 9 ? Math.pow(10, gy - 9) + 'B' : Math.pow(10, gy - 6) + 'M') + '</text>';
-    }
-    out += '<line x1="' + X(0.5) + '" y1="' + padT + '" x2="' + X(0.5) + '" y2="' + (h - padB) + '" class="chart-zero"/>';
-    RADAR.rows.forEach(function (r) {
-      var rad = 2.6 + Math.max(0, Math.log10(r.implied_value_usd) - 6) * 1.5;
-      out += '<circle cx="' + X(r.peer_odds).toFixed(1) + '" cy="' + Y(Math.log10(r.implied_value_usd)).toFixed(1) +
-        '" r="' + rad.toFixed(1) + '" fill="' + colors[r.farm.verdict] + '" opacity="0.72"><title>' +
-        escapeHtml(r.name) + '</title></circle>';
-    });
-    RADAR.rows.slice(0, 6).forEach(function (r, i) {
-      var x = X(r.peer_odds), y = Y(Math.log10(r.implied_value_usd));
-      var anchor = x > w - 190 ? 'end' : 'start';
-      var dy = [-8, 16, 28, -8, -8, 16][i] || -8;
-      out += '<text x="' + (anchor === 'end' ? x - 9 : x + 9) + '" y="' + (y + dy) +
-        '" class="chart-axis" font-weight="700" text-anchor="' + anchor + '">' + escapeHtml(r.name) + '</text>';
-    });
-    out += '<text x="' + (w / 2) + '" y="' + (h - 4) + '" class="chart-axis" text-anchor="middle">Peer odds \u2014 resembles launched peers (out-of-fold)</text></svg>';
-    return out;
-  }
-  $('opp-map').innerHTML = oppMap();
-
-  $('top-picks').parentElement.querySelector('.panel-head').innerHTML =
-    'Best farm value <small>\u00b7 by net/hour</small>';
-  var bestFarm = RADAR.rows.filter(function (r) { return r.farm.verdict === 'positive'; })
-    .sort(function (a, b) {
-      return b.farm.net_per_hour_usd - a.farm.net_per_hour_usd || a.rank - b.rank;
-    }).slice(0, 3);
-  $('top-picks').innerHTML = bestFarm.map(function (r) {
-    return '<div class="pick" data-slug="' + escapeHtml(r.slug) + '"><div><div class="pick-name">' +
-      escapeHtml(r.name) + '</div><div class="pick-sub">' + escapeHtml(chainLine(r)) + ' \u00b7 odds ' +
-      Math.round(r.peer_odds * 100) + '%</div></div>' +
-      '<div class="pick-nums"><div class="pick-imp">$' + r.farm.net_per_hour_usd.toFixed(2) + '/h</div>' +
-      '<div class="pick-sub">implied ' + money(r.implied_value_usd) + '</div>' +
-      '<span class="verdict v-' + r.farm.verdict + '">' + r.farm.verdict + '</span></div></div>';
-  }).join('');
-  $('top-picks').querySelectorAll('.pick').forEach(function (el) {
-    el.addEventListener('click', function () { openDrawer(el.getAttribute('data-slug')); });
-  });
-
-  var catCount = {};
-  RADAR.rows.forEach(function (r) { catCount[r.category] = (catCount[r.category] || 0) + 1; });
-  var cats = Object.keys(catCount).sort(function (a, b) { return catCount[b] - catCount[a]; }).slice(0, 6);
-  $('cat-bars').innerHTML = cats.map(function (c) {
-    return '<div class="cat-row"><span>' + escapeHtml(c) + '</span><div class="cat-bar"><i style="width:' +
-      Math.round((catCount[c] / catCount[cats[0]]) * 100) + '%"></i></div><b>' + catCount[c] + '</b></div>';
-  }).join('');
-
+  // ------------------------------------------------------------ charts
+  //
+  // Hand-written SVG, no library: the live-token scatter with the fitted
+  // size curve, and the out-of-fold residual histogram. Both read only the
+  // payload, so the pictures re-derive from the snapshot like the tables.
 
   function scatterSvg() {
     var chart = RADAR.chart;
@@ -209,6 +173,7 @@
     return out;
   }
 
+  // ------------------------------------------------------------ model card
 
   function renderModelCard() {
     var v = RADAR.validation;
@@ -234,9 +199,11 @@
       '). A product of a traded token cannot launch one.';
     $('model-card').innerHTML =
       '<h2>How implied value is computed</h2>' +
-      '<p>One function scores every row; no name is special-cased. 85% Huber size curve (fitted on ' + RADAR.size_curve.live_count +
-      ' live-token protocols, slope ' + RADAR.size_curve.slope.toFixed(2) + ', shrunk category residual) + 15% category-multiple model ' +
-      '(multiples shrunk toward the global median ' + GLOBAL_MEDIAN.toFixed(3) + '). Missing listing date scores as 365 days.</p>' +
+      '<p>Every row is scored by one function of the snapshot figures. No protocol name is special-cased, and no row is hand picked. ' +
+      'radar-5 keeps the radar-4 blend of two estimates in log space, 85% size curve and 15% multiple model (radar-3 used 70/30; the cross-validation weight sweep below is why it moved): a Huber-robust size curve fitted on the ' + RADAR.size_curve.live_count +
+      ' live-token protocols (market cap grows sublinearly with TVL, slope ' + RADAR.size_curve.slope.toFixed(2) +
+      ', plus a shrunk per-category residual), and the category-multiple model, whose multiples are shrunk toward the global median of ' +
+      GLOBAL_MEDIAN.toFixed(3) + ' by sample size. age_days is the time since the protocol was first listed; a protocol with no listing date is scored as 365 days old.</p>' +
       '<pre class="formula">' + escapeHtml(formula) + '</pre>' +
       '<h3 id="validation">Does it work? Cross-validation on live tokens</h3>' +
       '<p>' + escapeHtml(v.method) + ' The blend cuts log-space RMSE from ' + radar2.log_rmse.toFixed(3) +
@@ -292,23 +259,17 @@
       '<figure class="chart-fig">' + residualSvg() +
       '<figcaption>Out-of-fold log residuals of the blend. Wide is honest: that spread is the band on every row.</figcaption></figure></div>' +
       '<h3 id="peer-odds">Peer odds: which pre-token protocols resemble launched peers?</h3>' +
-      '<div class="metric-cards">' +
-      '<div class="metric"><b>' + RADAR.peer_odds.cv_auc.toFixed(3) + '</b><span>CV AUC, peer-odds model</span></div>' +
-      '<div class="metric"><b>' + RADAR.peer_odds.negative_control.mean_auc.toFixed(3) + '</b><span>negative control (shuffled labels)</span></div>' +
-      '<div class="metric"><b>' + RADAR.peer_odds.brier.toFixed(3) + '</b><span>Brier vs ' + RADAR.peer_odds.base_rate_brier.toFixed(3) + ' base rate</span></div>' +
-      '<div class="metric"><b>' + RADAR.peer_odds.with_token + '/' + RADAR.peer_odds.pre_token + '</b><span>with token / pre-token, ' + RADAR.peer_odds.protocols + ' protocols</span></div></div>' +
-      [['Peer-odds model (CV)', RADAR.peer_odds.cv_auc, ' hl'], ['Category token rate only', RADAR.peer_odds.category_only_auc, ''],
-       ['TVL only', RADAR.peer_odds.tvl_only_auc, ''], ['Negative control, shuffled', RADAR.peer_odds.negative_control.mean_auc, '']]
-        .map(function (row) {
-          return '<div class="auc-row' + row[2] + '"><span>' + row[0] + '</span><div class="auc-bar"><i style="width:' +
-            Math.round(row[1] * 100) + '%"></i></div><b>' + row[1].toFixed(3) + '</b></div>';
-        }).join('') +
-      '<ul class="bullets"><li>' + escapeHtml(RADAR.peer_odds.method) + '</li>' +
-      '<li>Negative control: ' + escapeHtml(RADAR.peer_odds.negative_control.note) + ' Mean AUC ' +
-      RADAR.peer_odds.negative_control.mean_auc.toFixed(3) + ' (sd ' + RADAR.peer_odds.negative_control.sd_auc.toFixed(3) +
-      ', range ' + RADAR.peer_odds.negative_control.min_auc.toFixed(3) + '\u2013' + RADAR.peer_odds.negative_control.max_auc.toFixed(3) +
-      ') over ' + RADAR.peer_odds.negative_control.shuffles + ' refits \u2014 signal, not leakage.</li>' +
-      '<li>' + escapeHtml(RADAR.peer_odds.caveat) + '</li></ul>' +
+      '<p>' + escapeHtml(RADAR.peer_odds.method) + ' On ' + RADAR.peer_odds.protocols + ' protocols (' +
+      RADAR.peer_odds.with_token + ' with a token, ' + RADAR.peer_odds.pre_token + ' pre-token) the out-of-fold AUC is ' +
+      RADAR.peer_odds.cv_auc.toFixed(3) + ', against ' + RADAR.peer_odds.tvl_only_auc.toFixed(3) +
+      ' for TVL alone and ' + RADAR.peer_odds.category_only_auc.toFixed(3) + ' for the category token rate alone. ' +
+      'Brier score ' + RADAR.peer_odds.brier.toFixed(3) + ' against ' + RADAR.peer_odds.base_rate_brier.toFixed(3) +
+      ' for predicting the base rate for everyone. Negative control: ' + escapeHtml(RADAR.peer_odds.negative_control.note) +
+      ' Shuffled-label AUC over ' + RADAR.peer_odds.negative_control.shuffles + ' refits: mean ' +
+      RADAR.peer_odds.negative_control.mean_auc.toFixed(3) + ', sd ' + RADAR.peer_odds.negative_control.sd_auc.toFixed(3) +
+      ', range ' + RADAR.peer_odds.negative_control.min_auc.toFixed(3) + ' to ' +
+      RADAR.peer_odds.negative_control.max_auc.toFixed(3) + '.</p>' +
+      '<p>' + escapeHtml(RADAR.peer_odds.caveat) + '</p>' +
       '<table class="multiple-table"><thead><tr><th>Feature (standardised)</th><th class="num">Weight</th></tr></thead><tbody>' +
       RADAR.peer_odds.coefficients.map(function (entry) {
         return '<tr><td>' + escapeHtml(entry.feature) + '</td><td class="num">' + entry.weight.toFixed(3) + '</td></tr>';
@@ -341,6 +302,10 @@
       '<p class="exclusion-note">' + escapeHtml(note) + '</p>';
   }
 
+  // ------------------------------------------------------------ farm plan
+  //
+  // Rebuilt here from the row alone, the same way the dossier's board.json
+  // builds it. If the two ever disagree, the drawer shows it.
 
   var FARM_BY_CATEGORY = {
     'Basis Trading': {
@@ -539,6 +504,7 @@
     ];
   }
 
+  // ------------------------------------------------------------ recompute
 
   function recomputeImplied(row) {
     var growthPct = Math.max(-80, Math.min(200, row.change_7d === null ? 0 : row.change_7d));
@@ -553,6 +519,7 @@
     return Math.round(Math.exp(0.85 * Math.log(sizeCurve) + 0.15 * Math.log(multipleModel)));
   }
 
+  // ------------------------------------------------------------ filtering
 
   function visibleRows() {
     var source = state.view === 'pre' ? RADAR.rows : RADAR.live;
@@ -612,6 +579,7 @@
         .join('');
   }
 
+  // ------------------------------------------------------------ table
 
   function pctCell(value) {
     if (value === null || value === undefined) return '<span class="pct-flat">n/a</span>';
@@ -741,6 +709,7 @@
     });
   }
 
+  // ------------------------------------------------------------ drawer
 
   function modelRow(label, value, strong) {
     return (
@@ -874,6 +843,7 @@
 
   $('drawer-close').addEventListener('click', closeDrawer);
 
+  // ------------------------------------------------------------ controls
 
   searchBox.addEventListener('input', function () {
     state.search = searchBox.value;
@@ -906,6 +876,7 @@
     setView('live');
   });
 
+  // ------------------------------------------------------------ deep links
 
   var params = new URLSearchParams(window.location.search);
   if (params.get('watchlist') === '1') {
@@ -917,6 +888,8 @@
   fillOptions();
   renderBoard();
   if (params.get('row')) openDrawer(params.get('row'));
+  // Deep link into the evidence: ?view=validation or ?view=provenance
+  // scrolls the model card section into frame after it renders.
   var viewTarget = params.get('view');
   if (viewTarget === 'validation' || viewTarget === 'provenance' || viewTarget === 'model' || viewTarget === 'charts' || viewTarget === 'peer-odds') {
     var targetEl = document.getElementById(viewTarget === 'model' ? 'model-card' : viewTarget);
