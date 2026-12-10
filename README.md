@@ -132,12 +132,7 @@ Two runs over the same snapshot are byte-identical.
 
 ## The dashboard
 
-`dashboard/index.html` renders the board from `data.js`. The first screen
-leads with the answer: a KPI strip (candidates, watchlist coverage,
-peer-odds AUC, cross-validated log RMSE, farm-positive rows), an
-opportunity map plotting every candidate's peer odds against its implied
-value with the farm verdict as colour, the top three picks as cards, and
-candidate counts by category. Below that: search, category
+`dashboard/index.html` renders the board from `data.js`: search, category
 and chain filters, a watchlist-only toggle, sortable rank and implied-value
 columns, and a detail drawer per protocol. The drawer shows the four
 multiplier components, recomputes the row's implied value from its raw
