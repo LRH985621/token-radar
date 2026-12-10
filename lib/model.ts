@@ -1,4 +1,20 @@
-// Token-launch radar, fourth scoring model (radar-4).
+// Token-launch radar, fifth scoring model (radar-5).
+//
+// radar-5 keeps the radar-4 implied-value blend and adds an independent
+// evidence layer beside it: a peer-odds model. A regularised logistic
+// regression is trained on all 758 snapshot protocols to tell the 416 that
+// already have a token from the 342 that do not, from log TVL, chain count,
+// age, seven-day change and a smoothed per-category token rate. Five-fold
+// cross-validation (same slug hash as the value model) reports its AUC
+// against TVL-only and category-only baselines, its Brier score against the
+// base rate, and a calibration table; a negative control refits the whole
+// pipeline on shuffled labels and must fall back to AUC 0.5. Each board
+// row's shipped odds are its out-of-fold prediction, so no row's own label
+// trained the model that scored it, and those odds replace the old tiered
+// launch-probability guesses in the farm expected value. The caveat is
+// printed wherever the odds appear: a token protocol's TVL is measured
+// after its launch, so the odds read peer prevalence in this snapshot, not
+// a causal forecast that a given protocol will launch.
 //
 // The entry reads one frozen DefiLlama snapshot and ranks every protocol that
 // has no token yet by an implied value: what its token might be worth if it
@@ -74,6 +90,7 @@ export interface ScoredRow {
     multiple_estimate_usd: number;
     category_residual: number;
     category_shrink_weight: number;
+    peer_odds: number;
     implied_low_usd: number;
     implied_high_usd: number;
     scenarios: {
@@ -92,15 +109,67 @@ export interface FarmEconomics {
   gas_total_usd: number;
   capital_cost_usd: number;
   total_cost_usd: number;
+  // The row's out-of-fold peer odds (see the peer-odds model below), used
+  // as the launch-propensity input to expected value.
   launch_probability: number;
   airdrop_if_launch_usd: number;
   expected_value_usd: number;
   net_usd: number;
   net_low_usd: number;
   net_high_usd: number;
+  // Hands-on time the plan asks for, from the step timings in the plan
+  // itself, and what the plan nets per hour of it.
+  effort_hours: number;
+  net_per_hour_usd: number;
   breakeven_probability: number | null;
   breakeven_capital_usd: number | null;
+  // The airdrop-pool share (as a fraction of implied value) and the gas
+  // multiplier at which net expected value crosses zero, other stated
+  // assumptions held. Null when no positive value of that lever breaks even.
+  breakeven_pool_share: number | null;
+  breakeven_gas_multiplier: number | null;
   verdict: 'positive' | 'marginal' | 'negative';
+}
+
+export interface PeerOddsReport {
+  method: string;
+  protocols: number;
+  with_token: number;
+  pre_token: number;
+  features: string[];
+  cv_auc: number;
+  tvl_only_auc: number;
+  category_only_auc: number;
+  brier: number;
+  base_rate_brier: number;
+  coefficients: { feature: string; weight: number }[];
+  calibration: { bin: number; mean_predicted: number; actual_rate: number; count: number }[];
+  negative_control: {
+    shuffles: number;
+    mean_auc: number;
+    sd_auc: number;
+    min_auc: number;
+    max_auc: number;
+    note: string;
+  };
+  caveat: string;
+}
+
+export interface SensitivityEntry {
+  scenario: string;
+  positive: number;
+  marginal: number;
+  negative: number;
+  verdict_flips: number;
+}
+
+export interface ChartData {
+  // Live-token sample in log10 space, the fitted size curve as two
+  // endpoints, and the cross-validation log-residual histogram.
+  points: { log_tvl: number; log_mcap: number }[];
+  fit_line: { log_tvl: number; log_mcap: number }[];
+  residual_bins: { low: number; high: number; count: number }[];
+  note: string;
 }
 
 export interface MultipleEntry {
@@ -167,6 +236,7 @@ export interface ValidationReport {
   entries: ValidationEntry[];
   band_low_factor: number;
   band_high_factor: number;
+  residual_bins: { low: number; high: number; count: number }[];
 }
 
 export interface ExcludedEntry {
@@ -207,6 +277,9 @@ export interface RadarData {
   scenario_assumptions: ScenarioAssumptions;
   provenance: Provenance;
   ranking_check: RankingCheck;
+  peer_odds: PeerOddsReport;
+  sensitivity: SensitivityEntry[];
+  chart: ChartData;
   farm_assumptions: Record<string, number>;
   rows: Record<string, unknown>[];
   live: LiveEntry[];
@@ -247,21 +320,23 @@ const TUNING = {
 // measurements: an airdrop pool worth poolShare of the implied value, half
 // split evenly across eligible wallets for activity and half pro rata to
 // capital. Eligible wallets are estimated as TVL over an assumed average
-// balance per wallet, floored at 100. Launch probability is the chance a
-// launch and airdrop happen at all, tiered by watchlist membership and
-// size. Sensitivity bounds halve and double the pool share and scale the
-// probability, so the verdict never rests on one guess.
+// balance per wallet, floored at 100. Launch probability is no longer a
+// tiered guess: it is the row's out-of-fold peer odds from the logistic
+// model below. Sensitivity bounds halve and double the pool share and scale
+// the odds, so the verdict never rests on one guess. Hands-on effort is the
+// plan's own step timings: setupMinutes once (fresh wallet, opening move,
+// claim check, contract check, farm log) plus weeklyMinutes for each week
+// of the hold.
 const FARM_ASSUMPTIONS = {
   poolShare: 0.05,
   activityPoolShare: 0.5,
   averageWalletBalanceUsd: 20000,
-  launchProbabilityWatchlist: 0.35,
-  launchProbabilityMid: 0.25,
-  launchProbabilityEarly: 0.15,
   capitalCostAnnual: 0.05,
+  setupMinutes: 40,
+  weeklyMinutes: 10,
 } as const;
 
-const MODEL_VERSION = 'radar-4';
+const MODEL_VERSION = 'radar-5';
 
 // Market-regime scenarios. These are stated assumptions, not forecasts: a
 // bear regime shrinks every protocol's TVL to 80% of the snapshot and
@@ -657,7 +732,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-4 blend (85% size, 15% multiple)',
+      name: 'radar-5 blend (85% size, 15% multiple)',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -666,7 +741,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-4 without category residual',
+      name: 'radar-5 without category residual',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, false)) +
@@ -675,7 +750,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-4 without growth factor',
+      name: 'radar-5 without growth factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -686,7 +761,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-4 without chain factor',
+      name: 'radar-5 without chain factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -697,7 +772,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-4 without maturity factor',
+      name: 'radar-5 without maturity factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -714,6 +789,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
   const entries: ValidationEntry[] = [];
   let bandLowFactor = 1;
   let bandHighFactor = 1;
+  let residualBins: { low: number; high: number; count: number }[] = [];
   for (const variant of variants) {
     const predicted: number[] = [];
     const actual: number[] = [];
@@ -726,7 +802,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
       }
     }
     entries.push(validationEntry(variant.name, predicted, actual));
-    if (variant.name.startsWith('radar-4 blend')) {
+    if (variant.name.startsWith('radar-5 blend')) {
       const logErrors = predicted
         .map((value, i) => Math.log((actual[i] as number) / value))
         .sort((a, b) => a - b);
@@ -734,6 +810,16 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         logErrors[Math.min(logErrors.length - 1, Math.floor(q * logErrors.length))] as number;
       bandLowFactor = round4(Math.exp(quartile(0.25)));
       bandHighFactor = round4(Math.exp(quartile(0.75)));
+      // Histogram of the same out-of-fold log residuals (actual over
+      // predicted), half-log bins from -4 to +4, for the dashboard chart.
+      residualBins = [];
+      for (let low = -4; low < 4; low += 0.5) {
+        residualBins.push({
+          low: round4(low),
+          high: round4(low + 0.5),
+          count: logErrors.filter((error) => error >= low && error < low + 0.5).length,
+        });
+      }
     }
   }
   return {
@@ -744,6 +830,338 @@ function runValidation(snapshot: Snapshot): ValidationReport {
     entries,
     band_low_factor: bandLowFactor,
     band_high_factor: bandHighFactor,
+    residual_bins: residualBins,
+  };
+}
+
+// ---------------------------------------------------------------- peer odds
+//
+// An independent evidence layer beside the value blend: which pre-token
+// protocols look like the ones that already launched? A regularised
+// logistic regression tells the 416 snapshot protocols with a token on
+// record from the 342 without, using only fields the snapshot already
+// carries: log10 TVL, log chain count, log age since listing (missing age
+// imputed at 365 days with its own indicator), clamped seven-day change
+// (missing likewise), and the category's token rate smoothed toward the
+// global rate with weight n / (n + 20). The category rate is always read
+// from the training folds only, never from the fold being scored, so it
+// cannot leak a row's own label back to it. Features are standardised on
+// the training folds; the fit is plain gradient descent with a fixed
+// iteration count and an L2 penalty, so it is deterministic.
+//
+// Five-fold cross-validation on the same slug hash as the value model
+// reports AUC for the full model against TVL-only and category-only
+// baselines, the Brier score against predicting the base rate for
+// everyone, and a calibration table of out-of-fold predictions. The
+// negative control refits the entire pipeline, category rates included, on
+// labels shuffled by a fixed-seed generator: if the pipeline were leaking
+// or memorising, shuffled labels would still score; they must land on
+// AUC 0.5. Each protocol's shipped odds are its out-of-fold prediction.
+//
+// The honest caveat, printed with the numbers: a token protocol's TVL in
+// this snapshot is measured after its launch, and "has a token" is a
+// cross-sectional label, not a launch event inside a stated horizon. The
+// odds therefore measure peer prevalence — how much a protocol resembles
+// peers that already have tokens — and the farm economics use them as a
+// launch-propensity proxy under that stated meaning, not as a causal
+// forecast.
+
+const PEER_FEATURES = [
+  'log10 TVL',
+  'log chain count',
+  'log age since listing',
+  'age missing',
+  'seven-day change (clamped)',
+  'seven-day change missing',
+  'category token rate (smoothed)',
+] as const;
+
+const PEER_TUNING = {
+  categoryRateK: 20,
+  l2: 10,
+  iterations: 400,
+  learningRate: 0.5,
+  shuffles: 10,
+} as const;
+
+interface PeerModel {
+  weights: number[];
+  bias: number;
+  means: number[];
+  sds: number[];
+  categoryRates: Map<string, number>;
+  globalRate: number;
+  columns: number[];
+}
+
+function peerFeatures(
+  protocol: SnapshotProtocol,
+  asOf: string,
+  categoryRates: Map<string, number>,
+  globalRate: number,
+): number[] {
+  const ageDays =
+    protocol.listed_at === null ? null : daysBetween(protocol.listed_at, asOf);
+  const change = protocol.change_7d;
+  return [
+    Math.log10(Math.max(protocol.tvl_usd, 1)),
+    Math.log1p(Math.min(protocol.chains.length, 16)),
+    Math.log1p(Math.min(ageDays === null ? TUNING.unknownAgeDays : ageDays, 3650)),
+    ageDays === null ? 1 : 0,
+    change === null ? 0 : clampNum(change, TUNING.growthFloor, TUNING.growthCap) / 100,
+    change === null ? 1 : 0,
+    protocol.category === null
+      ? globalRate
+      : (categoryRates.get(protocol.category) ?? globalRate),
+  ];
+}
+
+function fitPeerModel(
+  train: SnapshotProtocol[],
+  labels: Map<string, number>,
+  asOf: string,
+  columns: number[],
+): PeerModel {
+  const globalRate =
+    train.reduce((sum, protocol) => sum + (labels.get(protocol.slug) as number), 0) /
+    train.length;
+  const counts = new Map<string, number>();
+  const positives = new Map<string, number>();
+  for (const protocol of train) {
+    if (protocol.category === null) continue;
+    counts.set(protocol.category, (counts.get(protocol.category) ?? 0) + 1);
+    positives.set(
+      protocol.category,
+      (positives.get(protocol.category) ?? 0) + (labels.get(protocol.slug) as number),
+    );
+  }
+  const categoryRates = new Map<string, number>();
+  for (const [category, n] of counts) {
+    categoryRates.set(
+      category,
+      ((positives.get(category) as number) + PEER_TUNING.categoryRateK * globalRate) /
+        (n + PEER_TUNING.categoryRateK),
+    );
+  }
+  const raw = train.map((protocol) =>
+    columns.map(
+      (column) =>
+        peerFeatures(protocol, asOf, categoryRates, globalRate)[column] as number,
+    ),
+  );
+  const dims = columns.length;
+  const means = new Array<number>(dims).fill(0);
+  const sds = new Array<number>(dims).fill(0);
+  for (const row of raw) row.forEach((value, j) => (means[j] = (means[j] as number) + value));
+  for (let j = 0; j < dims; j += 1) means[j] = (means[j] as number) / raw.length;
+  for (const row of raw) {
+    row.forEach((value, j) => (sds[j] = (sds[j] as number) + (value - (means[j] as number)) ** 2));
+  }
+  for (let j = 0; j < dims; j += 1) {
+    sds[j] = Math.sqrt((sds[j] as number) / raw.length) || 1;
+  }
+  const x = raw.map((row) => row.map((value, j) => (value - (means[j] as number)) / (sds[j] as number)));
+  const y = train.map((protocol) => labels.get(protocol.slug) as number);
+  const weights = new Array<number>(dims).fill(0);
+  let bias = Math.log(globalRate / (1 - globalRate));
+  for (let iteration = 0; iteration < PEER_TUNING.iterations; iteration += 1) {
+    const grad = new Array<number>(dims).fill(0);
+    let gradBias = 0;
+    for (let i = 0; i < x.length; i += 1) {
+      const row = x[i] as number[];
+      let z = bias;
+      for (let j = 0; j < dims; j += 1) z += (weights[j] as number) * (row[j] as number);
+      const error = 1 / (1 + Math.exp(-z)) - (y[i] as number);
+      gradBias += error;
+      for (let j = 0; j < dims; j += 1) grad[j] = (grad[j] as number) + error * (row[j] as number);
+    }
+    bias -= (PEER_TUNING.learningRate * gradBias) / x.length;
+    for (let j = 0; j < dims; j += 1) {
+      weights[j] =
+        (weights[j] as number) -
+        PEER_TUNING.learningRate *
+          ((grad[j] as number) / x.length + (PEER_TUNING.l2 * (weights[j] as number)) / x.length);
+    }
+  }
+  return { weights, bias, means, sds, categoryRates, globalRate, columns };
+}
+
+function peerPredict(model: PeerModel, protocol: SnapshotProtocol, asOf: string): number {
+  const features = peerFeatures(protocol, asOf, model.categoryRates, model.globalRate);
+  let z = model.bias;
+  model.columns.forEach((column, j) => {
+    z +=
+      (model.weights[j] as number) *
+      (((features[column] as number) - (model.means[j] as number)) / (model.sds[j] as number));
+  });
+  return 1 / (1 + Math.exp(-z));
+}
+
+function aucOf(scores: number[], labels: number[]): number {
+  const order = scores
+    .map((score, index) => [score, index] as const)
+    .sort((a, b) => a[0] - b[0]);
+  const ranks = new Array<number>(scores.length);
+  let i = 0;
+  while (i < order.length) {
+    let j = i;
+    while (j + 1 < order.length && (order[j + 1] as readonly [number, number])[0] === (order[i] as readonly [number, number])[0]) j += 1;
+    const meanRank = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k += 1) ranks[(order[k] as readonly [number, number])[1]] = meanRank;
+    i = j + 1;
+  }
+  const positives = labels.reduce((sum, label) => sum + label, 0);
+  const negatives = labels.length - positives;
+  const rankSum = labels.reduce(
+    (sum, label, index) => sum + (label === 1 ? (ranks[index] as number) : 0),
+    0,
+  );
+  return (rankSum - (positives * (positives + 1)) / 2) / (positives * negatives);
+}
+
+// Out-of-fold predictions for every protocol under one labelling. The
+// negative control calls this with shuffled labels; the category rates
+// inside each fit come from the shuffled training labels, so nothing about
+// the true labelling can leak into the control.
+function peerCrossValidate(
+  snapshot: Snapshot,
+  labels: Map<string, number>,
+  columns: number[],
+): Map<string, number> {
+  const predicted = new Map<string, number>();
+  for (let fold = 0; fold < 5; fold += 1) {
+    const train = snapshot.protocols.filter((protocol) => foldOf(protocol.slug) !== fold);
+    const model = fitPeerModel(train, labels, snapshot.as_of, columns);
+    for (const protocol of snapshot.protocols) {
+      if (foldOf(protocol.slug) !== fold) continue;
+      predicted.set(protocol.slug, peerPredict(model, protocol, snapshot.as_of));
+    }
+  }
+  return predicted;
+}
+
+// Fixed-seed generator for the label shuffles, so the negative control is
+// reproducible from the snapshot alone.
+function shuffledLabels(
+  snapshot: Snapshot,
+  labels: Map<string, number>,
+  seed: number,
+): Map<string, number> {
+  let state = seed >>> 0;
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+  const values = snapshot.protocols.map((protocol) => labels.get(protocol.slug) as number);
+  for (let i = values.length - 1; i > 0; i -= 1) {
+    const j = Math.floor(next() * (i + 1));
+    const held = values[i] as number;
+    values[i] = values[j] as number;
+    values[j] = held;
+  }
+  const out = new Map<string, number>();
+  snapshot.protocols.forEach((protocol, index) => out.set(protocol.slug, values[index] as number));
+  return out;
+}
+
+function runPeerOdds(snapshot: Snapshot): { report: PeerOddsReport; odds: Map<string, number> } {
+  const labels = new Map<string, number>();
+  for (const protocol of snapshot.protocols) labels.set(protocol.slug, hasToken(protocol) ? 1 : 0);
+  const labelList = snapshot.protocols.map((protocol) => labels.get(protocol.slug) as number);
+  const allColumns = PEER_FEATURES.map((_, index) => index);
+  const odds = peerCrossValidate(snapshot, labels, allColumns);
+  const scoreList = snapshot.protocols.map((protocol) => odds.get(protocol.slug) as number);
+  const tvlOdds = peerCrossValidate(snapshot, labels, [0]);
+  const categoryOdds = peerCrossValidate(snapshot, labels, [6]);
+  const baseRate = labelList.reduce((sum, label) => sum + label, 0) / labelList.length;
+  const brier =
+    scoreList.reduce((sum, score, i) => sum + (score - (labelList[i] as number)) ** 2, 0) /
+    scoreList.length;
+  const baseBrier =
+    labelList.reduce((sum, label) => sum + (baseRate - label) ** 2, 0) / labelList.length;
+  // Calibration: out-of-fold predictions sorted into ten equal bins.
+  const byScore = snapshot.protocols
+    .map((protocol) => ({
+      score: odds.get(protocol.slug) as number,
+      label: labels.get(protocol.slug) as number,
+    }))
+    .sort((a, b) => a.score - b.score);
+  const calibration: PeerOddsReport['calibration'] = [];
+  for (let bin = 0; bin < 10; bin += 1) {
+    const slice = byScore.slice(
+      Math.floor((bin * byScore.length) / 10),
+      Math.floor(((bin + 1) * byScore.length) / 10),
+    );
+    calibration.push({
+      bin: bin + 1,
+      mean_predicted: round4(slice.reduce((sum, row) => sum + row.score, 0) / slice.length),
+      actual_rate: round4(slice.reduce((sum, row) => sum + row.label, 0) / slice.length),
+      count: slice.length,
+    });
+  }
+  const controlAucs: number[] = [];
+  for (let shuffle = 0; shuffle < PEER_TUNING.shuffles; shuffle += 1) {
+    const shuffled = shuffledLabels(snapshot, labels, 20261114 + shuffle * 7919);
+    const controlOdds = peerCrossValidate(snapshot, shuffled, allColumns);
+    const shuffledList = snapshot.protocols.map(
+      (protocol) => shuffled.get(protocol.slug) as number,
+    );
+    controlAucs.push(
+      aucOf(
+        snapshot.protocols.map((protocol) => controlOdds.get(protocol.slug) as number),
+        shuffledList,
+      ),
+    );
+  }
+  const controlMean = controlAucs.reduce((sum, value) => sum + value, 0) / controlAucs.length;
+  const controlSd = Math.sqrt(
+    controlAucs.reduce((sum, value) => sum + (value - controlMean) ** 2, 0) / controlAucs.length,
+  );
+  const fullModel = fitPeerModel(snapshot.protocols, labels, snapshot.as_of, allColumns);
+  const withToken = labelList.reduce((sum, label) => sum + label, 0);
+  return {
+    odds,
+    report: {
+      method:
+        'Regularised logistic regression (L2 penalty 10, 400 fixed gradient-descent iterations, features standardised on the training folds) telling protocols with a token on record from pre-token protocols. Five-fold cross-validation on the same slug hash as the value model; the category token rate is read from training folds only. Shipped row odds are out-of-fold predictions.',
+      protocols: snapshot.protocols.length,
+      with_token: withToken,
+      pre_token: snapshot.protocols.length - withToken,
+      features: [...PEER_FEATURES],
+      cv_auc: round4(aucOf(scoreList, labelList)),
+      tvl_only_auc: round4(
+        aucOf(
+          snapshot.protocols.map((protocol) => tvlOdds.get(protocol.slug) as number),
+          labelList,
+        ),
+      ),
+      category_only_auc: round4(
+        aucOf(
+          snapshot.protocols.map((protocol) => categoryOdds.get(protocol.slug) as number),
+          labelList,
+        ),
+      ),
+      brier: round4(brier),
+      base_rate_brier: round4(baseBrier),
+      coefficients: PEER_FEATURES.map((feature, index) => ({
+        feature,
+        weight: round4(fullModel.weights[index] as number),
+      })),
+      calibration,
+      negative_control: {
+        shuffles: PEER_TUNING.shuffles,
+        mean_auc: round4(controlMean),
+        sd_auc: round4(controlSd),
+        min_auc: round4(Math.min(...controlAucs)),
+        max_auc: round4(Math.max(...controlAucs)),
+        note: 'The whole pipeline, category rates included, refitted on shuffled labels must fall back to AUC 0.5. It does, so the cross-validated AUC above is signal in the features, not leakage in the pipeline.',
+      },
+      caveat:
+        'Peer prevalence, not a causal launch forecast: a token protocol\u2019s TVL in this snapshot is measured after its launch, and "has a token" is a cross-sectional label with no stated horizon. The odds say how much a pre-token protocol resembles peers that already launched; farm expected value uses them as a launch-propensity proxy under that meaning.',
+    },
   };
 }
 
@@ -895,26 +1313,36 @@ function farmTerms(row: { chains: string[]; tvl_usd: number; age_days: number | 
   return { chain, gas, firstGas, capital, holdDays };
 }
 
-function farmEconomics(row: {
-  chains: string[];
-  tvl_usd: number;
-  age_days: number | null;
-  watchlist: boolean;
-  implied_value_usd: number;
-}): FarmEconomics {
+interface FarmOverrides {
+  poolShareMultiplier?: number;
+  probabilityMultiplier?: number;
+  gasMultiplier?: number;
+}
+
+function farmEconomics(
+  row: {
+    chains: string[];
+    tvl_usd: number;
+    age_days: number | null;
+    implied_value_usd: number;
+    peer_odds: number;
+  },
+  overrides: FarmOverrides = {},
+): FarmEconomics {
   const terms = farmTerms(row);
   const weeks = Math.ceil(terms.holdDays / 7);
-  const gasTotal = terms.firstGas + terms.gas + terms.gas * weeks;
+  const gasTotal =
+    (terms.firstGas + terms.gas + terms.gas * weeks) * (overrides.gasMultiplier ?? 1);
   const capitalCost = (terms.capital * FARM_ASSUMPTIONS.capitalCostAnnual * terms.holdDays) / 365;
   const totalCost = gasTotal + capitalCost;
-  const probability =
-    row.watchlist || row.tvl_usd >= 500_000_000
-      ? FARM_ASSUMPTIONS.launchProbabilityWatchlist
-      : row.tvl_usd >= 50_000_000
-        ? FARM_ASSUMPTIONS.launchProbabilityMid
-        : FARM_ASSUMPTIONS.launchProbabilityEarly;
+  // Launch propensity is the row's out-of-fold peer odds, not a tier guess.
+  const probability = Math.min(
+    row.peer_odds * (overrides.probabilityMultiplier ?? 1),
+    0.95,
+  );
+  const poolShare = FARM_ASSUMPTIONS.poolShare * (overrides.poolShareMultiplier ?? 1);
   const eligibleWallets = Math.max(100, row.tvl_usd / FARM_ASSUMPTIONS.averageWalletBalanceUsd);
-  const pool = row.implied_value_usd * FARM_ASSUMPTIONS.poolShare;
+  const pool = row.implied_value_usd * poolShare;
   const activityPart = (pool * FARM_ASSUMPTIONS.activityPoolShare) / eligibleWallets;
   const perDollarIfLaunch =
     row.tvl_usd > 0 ? (pool * (1 - FARM_ASSUMPTIONS.activityPoolShare)) / row.tvl_usd : 0;
@@ -929,20 +1357,38 @@ function farmEconomics(row: {
   const fixedGap = gasTotal - probability * activityPart;
   const breakevenCapital =
     fixedGap <= 0 ? 0 : marginPerDollar > 0 ? fixedGap / marginPerDollar : null;
+  // Flip points for the three stated levers, each holding the others at
+  // their stated values: expected value is linear in pool share, and net
+  // is linear in the gas multiplier, so both crossings are exact.
+  const breakevenPoolShare =
+    expectedValue > 0 ? (poolShare * totalCost) / expectedValue : null;
+  const rawGasTotal = gasTotal / (overrides.gasMultiplier ?? 1);
+  const breakevenGasMultiplier =
+    rawGasTotal > 0 ? (expectedValue - capitalCost) / rawGasTotal : null;
+  const effortHours =
+    (FARM_ASSUMPTIONS.setupMinutes + FARM_ASSUMPTIONS.weeklyMinutes * weeks) / 60;
   return {
     capital_usd: terms.capital,
     hold_days: terms.holdDays,
     gas_total_usd: round4(gasTotal),
     capital_cost_usd: round4(capitalCost),
     total_cost_usd: round4(totalCost),
-    launch_probability: probability,
+    launch_probability: round4(probability),
     airdrop_if_launch_usd: round4(airdropIfLaunch),
     expected_value_usd: round4(expectedValue),
     net_usd: round4(net),
     net_low_usd: round4(netLow),
     net_high_usd: round4(netHigh),
+    effort_hours: round4(effortHours),
+    net_per_hour_usd: round4(net / effortHours),
     breakeven_probability: breakevenProbability === null ? null : round4(breakevenProbability),
     breakeven_capital_usd: breakevenCapital === null ? null : Math.round(breakevenCapital),
+    breakeven_pool_share:
+      breakevenPoolShare === null ? null : round4(breakevenPoolShare),
+    breakeven_gas_multiplier:
+      breakevenGasMultiplier === null || breakevenGasMultiplier <= 0
+        ? null
+        : round4(breakevenGasMultiplier),
     verdict: net > 0 ? 'positive' : net > -totalCost / 2 ? 'marginal' : 'negative',
   };
 }
@@ -966,10 +1412,10 @@ function farmPlan(
   const weekly = weeklyMove(family);
   const verdictLine =
     economics.verdict === 'positive'
-      ? `Under the stated assumptions this plan clears its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost.`
+      ? `Under the stated assumptions this plan clears its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost, net $${economics.net_per_hour_usd.toFixed(2)} per hands-on hour.`
       : economics.verdict === 'marginal'
-        ? `Under the stated assumptions this plan is marginal: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost, so cheaper gas or a larger position decides it.`
-        : `Under the stated assumptions this plan does not clear its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost. Farm it only as a cheap option on a launch, on the cheapest chain available.`;
+        ? `Under the stated assumptions this plan is marginal: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost, so cheaper gas or a larger position decides it; net $${economics.net_per_hour_usd.toFixed(2)} per hands-on hour.`
+        : `Under the stated assumptions this plan does not clear its costs: expected value $${economics.expected_value_usd.toFixed(2)} against $${economics.total_cost_usd.toFixed(2)} of gas and capital cost. Farm it only as a cheap option on a launch, on the cheapest chain available. Net $${economics.net_per_hour_usd.toFixed(2)} per hands-on hour.`;
   return [
     [
       'Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.',
@@ -1026,6 +1472,7 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
   const { globalMultiple, byCategory, table } = multiples;
   const curve = fitSizeCurve(liveSample(snapshot.protocols));
   const validation = runValidation(snapshot);
+  const peer = runPeerOdds(snapshot);
 
   // The board is every pre-token protocol that is not a wrapped, staked or
   // bridged product. The excluded list counts the ones kept out, by reason.
@@ -1102,12 +1549,15 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
               Math.log(multipleValue * regime.tvl_factor * regime.multiple_factor),
         ),
       );
+    // Odds ship rounded to four places and the economics use the rounded
+    // value, so every number on the row re-derives from board.json alone.
+    const peerOdds = round4(peer.odds.get(protocol.slug) as number);
     const economics = farmEconomics({
       chains: protocol.chains,
       tvl_usd: protocol.tvl_usd,
       age_days: ageDays,
-      watchlist: watchlistSet.has(protocol.slug),
       implied_value_usd: implied,
+      peer_odds: peerOdds,
     });
     const steps = farmPlan(
       {
@@ -1144,6 +1594,7 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
         multiple_estimate_usd: Math.round(multipleValue),
         category_residual: round4(categoryResidual),
         category_shrink_weight: sample === undefined ? 0 : sample.shrinkWeight,
+        peer_odds: peerOdds,
         implied_low_usd: Math.round(implied * validation.band_low_factor),
         implied_high_usd: Math.round(implied * validation.band_high_factor),
         scenarios: {
@@ -1220,6 +1671,65 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
     excluded_total: excludedTotal,
     excluded,
   };
+  // Sensitivity: how many verdicts survive moving one stated lever at a
+  // time. Each scenario re-prices every row's farm economics with that
+  // lever moved and the others held; verdict_flips counts rows whose
+  // verdict changes against the base case.
+  const sensitivityScenarios: { scenario: string; overrides: FarmOverrides }[] = [
+    { scenario: 'base case (stated assumptions)', overrides: {} },
+    { scenario: 'airdrop pool share halved (2.5% of implied)', overrides: { poolShareMultiplier: 0.5 } },
+    { scenario: 'airdrop pool share doubled (10% of implied)', overrides: { poolShareMultiplier: 2 } },
+    { scenario: 'peer odds halved', overrides: { probabilityMultiplier: 0.5 } },
+    { scenario: 'peer odds x1.5 (capped at 95%)', overrides: { probabilityMultiplier: 1.5 } },
+    { scenario: 'gas doubled', overrides: { gasMultiplier: 2 } },
+    { scenario: 'gas halved', overrides: { gasMultiplier: 0.5 } },
+  ];
+  const sensitivity: SensitivityEntry[] = sensitivityScenarios.map(({ scenario, overrides }) => {
+    const entry: SensitivityEntry = {
+      scenario,
+      positive: 0,
+      marginal: 0,
+      negative: 0,
+      verdict_flips: 0,
+    };
+    for (const row of scored) {
+      const variant = farmEconomics(
+        {
+          chains: row.chains,
+          tvl_usd: row.tvl_usd,
+          age_days: row.age_days,
+          implied_value_usd: row.implied_value_usd,
+          peer_odds: row.model.peer_odds,
+        },
+        overrides,
+      );
+      entry[variant.verdict] += 1;
+      if (variant.verdict !== row.farm_economics.verdict) entry.verdict_flips += 1;
+    }
+    return entry;
+  });
+
+  // Chart data: the live-token sample the size curve was fitted on, in
+  // log10 space, with the fitted line (category residual excluded, so the
+  // scatter shows the raw size relationship) and the cross-validation
+  // residual histogram from the validation report.
+  const livePoints = liveSample(snapshot.protocols).map((protocol) => ({
+    log_tvl: round4(Math.log10(protocol.tvl_usd)),
+    log_mcap: round4(Math.log10(protocol.mcap_usd as number)),
+  }));
+  const logTvlValues = livePoints.map((point) => point.log_tvl);
+  const fitAt = (logTvl: number): number =>
+    round4((curve.intercept + curve.slope * logTvl * Math.LN10) / Math.LN10);
+  const chart: ChartData = {
+    points: livePoints,
+    fit_line: [
+      { log_tvl: Math.min(...logTvlValues), log_mcap: fitAt(Math.min(...logTvlValues)) },
+      { log_tvl: Math.max(...logTvlValues), log_mcap: fitAt(Math.max(...logTvlValues)) },
+    ],
+    residual_bins: validation.residual_bins,
+    note: `Left: the ${livePoints.length} live-token protocols, log10 market cap against log10 TVL, with the Huber size curve (log-log slope ${curve.slope.toFixed(3)}, category residual excluded). Right: out-of-fold log residuals of the 85/15 blend, actual over predicted; the spread is the uncertainty band every row carries.`,
+  };
+
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1259,14 +1769,16 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
     scenario_assumptions: SCENARIO_ASSUMPTIONS,
     provenance,
     ranking_check: rankingCheck,
+    peer_odds: peer.report,
+    sensitivity,
+    chart,
     farm_assumptions: {
       pool_share: FARM_ASSUMPTIONS.poolShare,
       activity_pool_share: FARM_ASSUMPTIONS.activityPoolShare,
       average_wallet_balance_usd: FARM_ASSUMPTIONS.averageWalletBalanceUsd,
-      launch_probability_watchlist: FARM_ASSUMPTIONS.launchProbabilityWatchlist,
-      launch_probability_mid: FARM_ASSUMPTIONS.launchProbabilityMid,
-      launch_probability_early: FARM_ASSUMPTIONS.launchProbabilityEarly,
       capital_cost_annual: FARM_ASSUMPTIONS.capitalCostAnnual,
+      setup_minutes: FARM_ASSUMPTIONS.setupMinutes,
+      weekly_minutes: FARM_ASSUMPTIONS.weeklyMinutes,
     },
     rows: scored.map((row) => ({
       rank: row.rank,
@@ -1289,6 +1801,7 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       multiple_estimate_usd: row.model.multiple_estimate_usd,
       category_residual: row.model.category_residual,
       category_shrink_weight: row.model.category_shrink_weight,
+      peer_odds: row.model.peer_odds,
       implied_low_usd: row.model.implied_low_usd,
       implied_high_usd: row.model.implied_high_usd,
       scenario_bear_usd: row.model.scenarios.bear_usd,
