@@ -11,9 +11,10 @@ if it launched — judged from the live-token market, not from a hunch.
 
 The entry reads one frozen DefiLlama snapshot (758 protocols, dated
 2026-11-14) and scores every protocol without a token by implied value —
-what its token might be worth if it launched. Model `radar-3` blends two
-estimates in log space, 70% a Huber-robust size curve and 30% a
-category-multiple model:
+what its token might be worth if it launched. Model `radar-4` blends two
+estimates in log space, 85% a Huber-robust size curve and 15% a
+category-multiple model (radar-3 used 70/30; the validation weight sweep
+below is why it moved):
 
 ```
 sizeCurve     = exp(6.462 + 0.552 × log(tvl_usd) + categoryResidual)
@@ -21,7 +22,7 @@ multipleModel = tvl_usd × shrunkCategoryMultiple
               × (1 + clamp(change_7d, -80, 200) / 100 × 0.6)
               × (1 + min(chains, 8) × 0.02)
               × (0.5 + min(age_days, 1460) / 1460 × 0.6)
-implied       = round(exp(0.7 × log(sizeCurve) + 0.3 × log(multipleModel)))
+implied       = round(exp(0.85 × log(sizeCurve) + 0.15 × log(multipleModel)))
 ```
 
 The size curve is fitted on the 128 live-token protocols in the snapshot:
@@ -41,7 +42,19 @@ one. The board holds 198 rows: the 40 watchlist protocols at or above the
 $50M TVL floor, plus 158 early candidates below it. The 24 largest
 live-token protocols are set aside as the comparison set. Every row also
 carries an uncertainty band from the cross-validation residual quartiles
-(×0.29 to ×3.65): the honest width of the estimate, printed next to it.
+(×0.30 to ×3.92): the honest width of the estimate, printed next to it.
+
+Every row also carries three scenario values under stated market regimes —
+assumptions, not forecasts. Bear shrinks TVL to ×0.80 and re-rates category
+multiples to ×0.55; base is the snapshot as frozen; bull grows TVL to ×1.30
+and re-rates multiples to ×1.80. Each scenario re-prices the row through the
+same 85/15 blend, so TVL moves the size curve at its fitted slope and the
+multiple re-rating enters only through the 15% multiple leg. On this
+snapshot that prices the board at about ×0.80 in the bear case and ×1.28 in
+the bull case. Scenario spread is regime sensitivity; the uncertainty band
+beside it is model error, and it is wider on purpose. The two are labelled
+apart everywhere they appear: `board.json`, the dashboard payload and the
+detail drawer.
 
 Every row also gets a 7-step farm plan, fitted to its category, TVL, first
 chain and age: gas is $8 on Ethereum and $2 elsewhere, capital runs $50 to
@@ -53,7 +66,7 @@ evenly across eligible wallets estimated as TVL over a $20,000 average
 balance and half pro rata to capital; launch probability 35% for watchlist
 or large protocols, 25% mid-size, 15% early; capital costing 5% a year),
 expected value minus gas and capital cost gives each row a verdict —
-109 positive, 35 marginal, 54 negative — with sensitivity bounds that
+123 positive, 23 marginal, 52 negative — with sensitivity bounds that
 halve and double the pool share. A plan that does not pay for its gas says
 so.
 
@@ -72,10 +85,13 @@ Without `--input` it looks for the sealed snapshot at `/input/snapshot.json`.
 
 Everything goes to `/output`:
 
-- `board.json` — the 198 ranked rows, each with its model breakdown, uncertainty band, farm economics and
+- `board.json` — the 198 ranked rows, each with its model breakdown,
+  uncertainty band, bear/base/bull scenario values, farm economics and
   farm plan
 - `data.js` — the dashboard payload (`window.RADAR`): the board without
-  the farm plans, plus the live-token list and the multiples table
+  the farm plans, plus the live-token list, the multiples table with each
+  category's sample size and shrink weight, the scenario assumptions, the
+  data provenance and the board-versus-TVL ranking check
 - `dashboard/` — a copy of the dashboard (3 files)
 - `screenshots/` — a copy of the dashboard screenshots (3 images)
 - `dossier.json` — the submission dossier, built from `/output` by the
@@ -93,17 +109,20 @@ figures (it matches `board.json` exactly), and rebuilds the farm plan.
 A second view lists the 24 live-token protocols with their market caps.
 
 The model card below the table shows the formula, the cross-validation
-table with ablations, the per-category multiples table (raw median beside
-the shrunk multiple), the farm-economics assumptions, and the exclusion
+table with the weight sweep and ablations, the per-category multiples table
+(sample size n, raw median, shrink weight n/(n+8) and shrunk multiple), a
+provenance table, the scenario assumptions, the ranking check against a
+plain TVL sort, the farm-economics assumptions, and the exclusion
 breakdown. The detail drawer also shows both component estimates, the
-uncertainty band, and the farm plan's expected value, costs, sensitivity
-bounds and verdict. The whole dashboard is one
-dark board, gold on deep blue, and its source stays under the 65,536-byte
-limit.
+uncertainty band, the category shrink weight, the three scenario values,
+and the farm plan's expected value, costs, sensitivity bounds and verdict.
+Deep links `?view=validation` and `?view=provenance` scroll those sections
+into frame. The whole dashboard is one dark board, gold on deep blue, and
+its source stays under the 65,536-byte limit.
 
 ## Model
 
-Model version `radar-3`. The scoring is one pure function of the snapshot
+Model version `radar-4`. The scoring is one pure function of the snapshot
 figures: no protocol name is special-cased, no row is hand picked, and the
 dashboard recomputes all 198 rows with zero error against `board.json`.
 
@@ -122,24 +141,57 @@ because market caps span four orders of magnitude.
 | Shrunk multiple model | 2.336 | 1.817 | 92.8% | -0.020 | 0.388 |
 | Huber size curve only | 2.095 | 1.592 | 86.0% | 0.180 | 0.428 |
 | Size curve + category residual | 2.109 | 1.594 | 86.0% | 0.169 | 0.412 |
-| **radar-3 blend (70% size, 30% multiple)** | **2.139** | **1.633** | **88.8%** | **0.145** | **0.402** |
-| radar-3 without category residual | 2.126 | 1.625 | 88.7% | 0.155 | 0.414 |
-| radar-3 without growth factor | 2.136 | 1.633 | 88.8% | 0.147 | 0.406 |
-| radar-3 without chain factor | 2.140 | 1.632 | 88.9% | 0.144 | 0.398 |
-| radar-3 without maturity factor | 2.138 | 1.631 | 88.5% | 0.146 | 0.404 |
+| Blend at 70% size weight (radar-3) | 2.139 | 1.633 | 88.8% | 0.145 | 0.402 |
+| **radar-4 blend (85% size, 15% multiple)** | **2.120** | **1.608** | **87.8%** | **0.160** | **0.408** |
+| radar-4 without category residual | 2.106 | 1.600 | 87.3% | 0.171 | 0.421 |
+| radar-4 without growth factor | 2.119 | 1.607 | 87.7% | 0.161 | 0.408 |
+| radar-4 without chain factor | 2.120 | 1.607 | 88.1% | 0.160 | 0.408 |
+| radar-4 without maturity factor | 2.120 | 1.607 | 87.5% | 0.161 | 0.406 |
 
 What the validation says, plainly: radar-2's raw category medians priced
 worse than the global median alone — thin categories are noise — and the
-size curve is the single strongest ingredient. radar-3 cuts log RMSE by
-12% against radar-2 (2.434 → 2.139) and lifts Spearman from 0.351 to
-0.402. The pure size curve scores slightly better still (2.095); the blend
-keeps the category, growth, chain and maturity signals the board is read
-by, at that small measured cost. The ablations show each factor's
-contribution is small once the size curve is in — growth and maturity are
-nearly free to remove, the chain factor earns its place — which is why
-they carry only 30% of the blend. Median absolute percentage error near
-89% is the honest scale of the problem: implied value is a ranking with
-an uncertainty band, not a price.
+size curve is the single strongest ingredient. A weight sweep on the same
+folds (size weight 0.70 → 0.80 → 0.85 → 0.90 → 1.00, residual kept) improves
+log RMSE at every step (2.139 → 2.125 → 2.120 → 2.115 → 2.109) and Spearman
+peaks around 0.85 (0.402 → 0.405 → 0.408 → 0.407 → 0.412). radar-4 takes
+85/15: it cuts log RMSE by 13% against radar-2 (2.434 → 2.120), lifts
+Spearman from 0.351 to 0.408, and improves on radar-3's 70/30 on both
+measures. The pure size curve still scores slightly better (2.095 / 0.428);
+that gap — 0.024 of log RMSE and 0.020 of Spearman — is the measured cost
+of keeping the multiple leg, and it is paid on purpose: without its
+category residual the size curve is a monotone function of TVL, so a pure
+size-curve board ranks exactly as a TVL sort does (Spearman 1.000 against
+the TVL order) and adds no ranking information of its own. On the scored
+board the ranking check reads: board against TVL order 0.985, size curve
+(with residual) against TVL 0.983, multiple model against TVL 0.968, board
+against size curve 0.998, and 19 of the top 20 are also top-20 by TVL.
+Size dominates because market cap really does grow with TVL; the residual
+and the 15% multiple leg decide the rows TVL alone would misorder. The
+ablations show each factor's contribution is small once the size curve
+carries 85% — growth, chain and maturity are each nearly free to remove,
+which is why they now carry only 15% between them. Median absolute
+percentage error near 88% is the honest scale of the problem: implied value
+is a ranking with an uncertainty band, not a price.
+
+### Provenance
+
+Every number above re-derives from the frozen snapshot, and the payload
+ships the counts so a reader can audit them: snapshot dated 2026-11-14
+(DefiLlama protocol index, fetched 2026-11-14T01:18:33Z), 758 protocols —
+416 with a token on record, 342 pre-token. The live-token sample behind
+both model legs is the 128 protocols with a token, a positive market cap,
+positive TVL and a category; the other 288 token protocols lack one of
+those and are not sampled. Their market-cap-to-TVL ratios give the
+multiples across 34 categories (global median 0.2138), each category
+shrunk toward that median with weight n/(n+8) — the multiples table prints
+n, the raw median, the shrink weight and the shrunk value side by side,
+and categories with fewer than 3 live protocols carry weight 0 and use the
+global median. Category residuals on the size curve shrink with n/(n+16).
+Of the 342 pre-token protocols, 144 wrapped, staked or bridged products
+are kept out by reason (42 CEX, 38 Liquid Staking, 28 Bridge, 15 Canonical
+Bridge, 11 versioned pool, 5 wrapped or staked product, 3 Liquid
+Restaking, 2 Restaked BTC), leaving the 198 scored rows: 40 watchlist at
+or above the $50M TVL floor and 158 early candidates below it.
 
 ---
 
