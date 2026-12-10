@@ -11,7 +11,7 @@ if it launched — judged from the live-token market, not from a hunch.
 
 The entry reads one frozen DefiLlama snapshot (758 protocols, dated
 2026-11-14) and scores every protocol without a token by implied value —
-what its token might be worth if it launched. Model `radar-5` keeps the radar-4 blend of two
+what its token might be worth if it launched. Model `radar-7` keeps the radar-5 scoring — the radar-4 blend of two
 estimates in log space, 85% a Huber-robust size curve and 15% a
 category-multiple model (radar-3 used 70/30; the validation weight sweep
 below is why it moved):
@@ -99,6 +99,46 @@ the odds flips 51 of 198 verdicts (107 positive), doubling the pool flips
 45 (158 positive), doubling gas flips 51. A plan that does not pay for its
 gas says so.
 
+Beside the board sits a portfolio simulator: give it a budget, hours per
+week and a risk setting, and it splits the budget across farm plans by
+greedy marginal allocation in $10 steps. Risk sets the peer-odds floor
+(conservative 50%, balanced 35%, aggressive 20%), the per-protocol cap
+(15% / 40% / 60% of budget) and whether marginal-verdict rows may enter
+(aggressive only); only positive net-per-hour rows are eligible. Stated
+assumptions: the airdrop a position earns scales with the square root of
+capital against the plan's tier capital (diminishing returns), gas is the
+plan's fixed gas, capital costs 5% a year, and hands-on effort is the
+plan's own hours inside an 8-week campaign at the stated hours per week.
+It reports the allocation table, total net expected value, bear/bull
+bounds (odds and pool halved; odds ×1.5 capped at 80% and pool doubled,
+as on every row), EV per hands-on hour, and two baselines priced the same
+way: all-in on the best net-per-hour row, and an equal split across the
+top ten. At the defaults ($1,000, 2 hours a week, balanced) it picks 10
+protocols for $2,354 of net expected value (bear $470, bull $4,959,
+15.3 hands-on hours, $154 per hour), against $985 all-in and $2,312 for
+the equal top ten. It is a decision layer over the same stated farm
+assumptions, not a promise: the sensitivity table and flip points still
+govern how much of that EV survives worse assumptions.
+
+The evidence layer also carries a temporal backtest beside the random-fold
+cross-validation. Protocols with a known listing date are split at the
+median age (677 days): the 324 older protocols train both shipped models
+exactly as-is, the 321 younger are scored untouched, and 113 with no
+listing date are excluded from this check only. On the 31 younger
+live-token protocols (trained on 64 older) the 85/15 blend prices at log
+RMSE 2.305 with Spearman 0.256, against 2.601 / 0.244 for the global
+multiple alone and 2.120 / 0.408 in random-fold cross-validation. Peer
+odds on the younger cohort score AUC 0.617 (cross-validation 0.755) with
+Brier 0.250 against 0.230 for the cohort base rate. Plainly: the ranking
+signal survives the cohort shift and still beats the baselines, but it
+weakens, and the odds under-predict younger protocols — the calibration
+chart in the dashboard plots the ten out-of-fold deciles (which track the
+diagonal) against the five backtest quintiles (which sit above it) — so
+the odds are a ranking, not a calibrated probability across cohorts. It is
+a cohort split, not a launch-event forecast: the snapshot measures TVL and
+token status once, and the peer-odds age feature is extrapolated below its
+training range here, by construction.
+
 ## How to run
 
 Node 22 or newer, no install step — the TypeScript is erasable, so it runs
@@ -124,7 +164,7 @@ Everything goes to `/output`:
   report (AUCs, coefficients, calibration, negative control), the
   sensitivity table and the chart data
 - `dashboard/` — a copy of the dashboard (3 files)
-- `screenshots/` — a copy of the dashboard screenshots (4 images: board, detail, filtered, model evidence)
+- `screenshots/` — a copy of the dashboard screenshots (4 images: board, detail, portfolio simulator, temporal backtest with calibration chart)
 - `dossier.json` — the submission dossier, built from `/output` by the
   kit's vendor library
 
@@ -153,14 +193,18 @@ implied value. The detail drawer also shows both component estimates, the
 uncertainty band, the category shrink weight, the three scenario values,
 and the farm plan's peer odds, expected value, costs, sensitivity bounds,
 hands-on effort, net per hands-on hour, flip points and verdict.
-Deep links `?view=validation`, `?view=provenance`, `?view=charts` and
-`?view=peer-odds` scroll those sections into frame. The whole dashboard is
+Deep links `?view=validation`, `?view=provenance`, `?view=charts`,
+`?view=peer-odds`, `?view=backtest` and `?view=simulator` scroll those
+sections into frame. The portfolio simulator sits between the board and
+the model card; the model card adds the temporal-backtest section and the
+calibration chart (out-of-fold deciles and backtest quintiles against the
+diagonal). The whole dashboard is
 one dark board, gold on deep blue, and its source stays under the
 65,536-byte limit.
 
 ## Model
 
-Model version `radar-5`. The scoring is one pure function of the snapshot
+Model version `radar-7` (scoring unchanged from radar-5; radar-7 adds the portfolio simulator and the temporal backtest below). The scoring is one pure function of the snapshot
 figures: no protocol name is special-cased, no row is hand picked, and the
 dashboard recomputes all 198 rows with zero error against `board.json`.
 
