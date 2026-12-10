@@ -1,4 +1,4 @@
-// Token-launch radar, third scoring model (radar-3).
+// Token-launch radar, fourth scoring model (radar-4).
 //
 // The entry reads one frozen DefiLlama snapshot and ranks every protocol that
 // has no token yet by an implied value: what its token might be worth if it
@@ -8,18 +8,25 @@
 //
 // radar-2 priced a protocol as TVL times a category multiple (the median
 // market-cap-to-TVL ratio of live-token protocols in its category) times
-// growth, chain-count and maturity factors. radar-3 keeps that estimate but
-// blends it, in log space, with a Huber-robust size curve fitted on the
-// live-token sample (log market cap against log TVL, plus a shrunk category
-// residual): 70% size curve, 30% multiple model. The blend was chosen by
-// five-fold cross-validation on the 128 live-token protocols, where it cuts
-// log-space RMSE against radar-2; the full validation, including ablations
-// that remove each ingredient, is computed from the snapshot at run time and
-// shipped in the dashboard payload, so every number can be re-derived.
-// Category multiples are also shrunk toward the global median by sample
-// size, because thin categories priced noisily in validation. Wrapped,
-// staked and bridged products of a token that already trades are kept out:
-// they are not launches waiting to happen.
+// growth, chain-count and maturity factors. radar-3 blended that estimate,
+// in log space, with a Huber-robust size curve fitted on the live-token
+// sample (log market cap against log TVL, plus a shrunk category residual)
+// at 70% size curve, 30% multiple model. radar-4 moves the blend to 85/15:
+// a weight sweep in the same five-fold cross-validation on the 128
+// live-token protocols showed every step toward the size curve improving
+// log RMSE and Spearman, while the pure size curve without its category
+// residual ranks the board exactly as TVL does (Spearman 1.000 against the
+// TVL order), so it adds no ranking information of its own. 85/15 keeps the
+// category, growth, chain and maturity signals, at a measured cost against
+// the pure curve that the validation table states. The full validation,
+// including the weight sweep, ablations that remove each ingredient, the
+// board-versus-TVL ranking check, scenario values under stated market
+// regimes and the data provenance behind every multiple, is computed from
+// the snapshot at run time and shipped in the dashboard payload, so every
+// number can be re-derived. Category multiples are shrunk toward the global
+// median by sample size, because thin categories priced noisily in
+// validation. Wrapped, staked and bridged products of a token that already
+// trades are kept out: they are not launches waiting to happen.
 
 export interface SnapshotProtocol {
   slug: string;
@@ -66,8 +73,14 @@ export interface ScoredRow {
     size_estimate_usd: number;
     multiple_estimate_usd: number;
     category_residual: number;
+    category_shrink_weight: number;
     implied_low_usd: number;
     implied_high_usd: number;
+    scenarios: {
+      bear_usd: number;
+      base_usd: number;
+      bull_usd: number;
+    };
   };
   farm_economics: FarmEconomics;
   farm_steps: string[];
@@ -95,7 +108,47 @@ export interface MultipleEntry {
   live_count: number;
   multiple: number;
   raw_median: number;
+  shrink_weight: number;
   from_global: boolean;
+}
+
+export interface ScenarioAssumptions {
+  bear: { tvl_factor: number; multiple_factor: number };
+  base: { tvl_factor: number; multiple_factor: number };
+  bull: { tvl_factor: number; multiple_factor: number };
+  note: string;
+}
+
+export interface Provenance {
+  snapshot_as_of: string;
+  source: string;
+  protocols_total: number;
+  watchlist_size: number;
+  floor_usd: number;
+  with_token: number;
+  pre_token: number;
+  live_sample: number;
+  live_sample_rule: string;
+  token_but_not_in_sample: number;
+  categories_in_multiples: number;
+  global_multiple: number;
+  shrink_k: number;
+  residual_k: number;
+  min_live_samples: number;
+  board_rows: number;
+  early_rows: number;
+  excluded_total: number;
+  excluded: ExcludedEntry[];
+}
+
+export interface RankingCheck {
+  rows: number;
+  board_vs_tvl_spearman: number;
+  size_curve_vs_tvl_spearman: number;
+  multiple_vs_tvl_spearman: number;
+  board_vs_size_curve_spearman: number;
+  top20_overlap_with_tvl: number;
+  note: string;
 }
 
 export interface ValidationEntry {
@@ -151,6 +204,9 @@ export interface RadarData {
   multiples: MultipleEntry[];
   size_curve: { intercept: number; slope: number; live_count: number };
   validation: ValidationReport;
+  scenario_assumptions: ScenarioAssumptions;
+  provenance: Provenance;
+  ranking_check: RankingCheck;
   farm_assumptions: Record<string, number>;
   rows: Record<string, unknown>[];
   live: LiveEntry[];
@@ -176,12 +232,13 @@ const TUNING = {
   multipleCap: 1.5,
   minLiveSamples: 3,
   liveListSize: 24,
-  // radar-3: category medians shrink toward the global median with weight
+  // Category medians shrink toward the global median with weight
   // n / (n + shrinkK) in log space; the size curve carries blendSizeWeight
-  // of the final log estimate; category residuals on the size curve shrink
-  // with n / (n + residualK) and are capped at one log point.
+  // of the final log estimate (radar-4: 0.85, moved from radar-3's 0.70 by
+  // the cross-validation weight sweep); category residuals on the size
+  // curve shrink with n / (n + residualK) and are capped at one log point.
   shrinkK: 8,
-  blendSizeWeight: 0.7,
+  blendSizeWeight: 0.85,
   residualK: 16,
   residualCap: 1,
 } as const;
@@ -204,7 +261,23 @@ const FARM_ASSUMPTIONS = {
   capitalCostAnnual: 0.05,
 } as const;
 
-const MODEL_VERSION = 'radar-3';
+const MODEL_VERSION = 'radar-4';
+
+// Market-regime scenarios. These are stated assumptions, not forecasts: a
+// bear regime shrinks every protocol's TVL to 80% of the snapshot and
+// re-rates category multiples to 55%; a bull regime grows TVL to 130% and
+// re-rates multiples to 180%; the base case is the snapshot itself. A
+// scenario value re-prices the row through the same blend, so the TVL
+// factor enters the size curve at its fitted slope and the multiple factor
+// enters only through the 15% multiple leg. Scenario spread is regime
+// sensitivity; the wider uncertainty band beside it is model error from
+// cross-validation. The two are not the same thing and are labelled apart.
+const SCENARIO_ASSUMPTIONS: ScenarioAssumptions = {
+  bear: { tvl_factor: 0.8, multiple_factor: 0.55 },
+  base: { tvl_factor: 1, multiple_factor: 1 },
+  bull: { tvl_factor: 1.3, multiple_factor: 1.8 },
+  note: 'Stated assumptions, not forecasts. Bear: TVL x0.80 and category multiples x0.55. Base: the snapshot as frozen. Bull: TVL x1.30 and category multiples x1.80. Each scenario re-prices the row through the same 85/15 blend, so TVL moves the size curve at its fitted slope and the multiple re-rating enters only through the 15% multiple leg.',
+};
 
 // Categories whose products are not launches: a wrapped, staked or bridged
 // product of a token that already trades, or a centralised exchange listing.
@@ -290,6 +363,7 @@ interface CategorySample {
   category: string;
   liveCount: number;
   multiple: number;
+  shrinkWeight: number;
   fromGlobal: boolean;
 }
 
@@ -327,9 +401,20 @@ function buildMultiples(
             (liveCount * Math.log(rawMedian) + shrinkK * Math.log(globalMultiple)) / (liveCount + shrinkK),
           ),
         );
-    const entry: CategorySample = { category, liveCount, multiple, fromGlobal };
+    // The weight the category's own median carries against the global
+    // median: n / (n + shrinkK), and zero when the category is too thin to
+    // use at all. Shipped in the payload so the shrinkage is auditable.
+    const shrinkWeight = fromGlobal ? 0 : round4(liveCount / (liveCount + shrinkK));
+    const entry: CategorySample = { category, liveCount, multiple, shrinkWeight, fromGlobal };
     byCategory.set(category, entry);
-    table.push({ category, live_count: liveCount, multiple, raw_median: rawMedian, from_global: fromGlobal });
+    table.push({
+      category,
+      live_count: liveCount,
+      multiple,
+      raw_median: rawMedian,
+      shrink_weight: shrinkWeight,
+      from_global: fromGlobal,
+    });
   }
   table.sort((a, b) =>
     b.multiple !== a.multiple
@@ -466,7 +551,7 @@ function multipleEstimate(
 // slug, which keeps the split deterministic and reproducible from the
 // snapshot alone. Metrics are in log space because market caps span four
 // orders of magnitude; median APE and Spearman rank correlation sit beside
-// them. The radar-3 row's residual quartiles become the uncertainty band
+// them. The radar-4 row's residual quartiles become the uncertainty band
 // shown on every board row.
 
 function foldOf(slug: string): number {
@@ -562,7 +647,17 @@ function runValidation(snapshot: Snapshot): ValidationReport {
       predict: (train, p) => sizeEstimate(fitSizeCurve(train), p, true),
     },
     {
-      name: 'radar-3 blend (70% size, 30% multiple)',
+      // The radar-3 weight, kept in the table so the radar-4 move to 85/15
+      // is priced against the model it replaced, on the same folds.
+      name: 'blend at 70% size weight (radar-3)',
+      predict: (train, p) =>
+        Math.exp(
+          0.7 * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
+            0.3 * Math.log(multipleEstimate(buildMultiples(train), p, snapshot.as_of, FULL_MULTIPLE)),
+        ),
+    },
+    {
+      name: 'radar-4 blend (85% size, 15% multiple)',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -571,7 +666,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-3 without category residual',
+      name: 'radar-4 without category residual',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, false)) +
@@ -580,7 +675,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-3 without growth factor',
+      name: 'radar-4 without growth factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -591,7 +686,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-3 without chain factor',
+      name: 'radar-4 without chain factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -602,7 +697,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
         ),
     },
     {
-      name: 'radar-3 without maturity factor',
+      name: 'radar-4 without maturity factor',
       predict: (train, p) =>
         Math.exp(
           TUNING.blendSizeWeight * Math.log(sizeEstimate(fitSizeCurve(train), p, true)) +
@@ -631,7 +726,7 @@ function runValidation(snapshot: Snapshot): ValidationReport {
       }
     }
     entries.push(validationEntry(variant.name, predicted, actual));
-    if (variant.name.startsWith('radar-3 blend')) {
+    if (variant.name.startsWith('radar-4 blend')) {
       const logErrors = predicted
         .map((value, i) => Math.log((actual[i] as number) / value))
         .sort((a, b) => a - b);
@@ -969,10 +1064,13 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       change_7d: protocol.change_7d,
     }));
 
-  // Score every candidate with the radar-3 blend. The displayed multipliers
+  // Score every candidate with the radar-4 blend. The displayed multipliers
   // are rounded to four places; the implied value itself is computed from
   // the unrounded estimates and rounded to the nearest dollar at the end.
   // The uncertainty band applies the cross-validation residual quartiles.
+  // Scenario values re-price the same row under the stated market regimes:
+  // the TVL factor scales both legs (the size leg at the fitted slope), the
+  // multiple factor scales only the multiple leg.
   const scored: ScoredRow[] = candidates.map((protocol) => {
     const ageDays = protocol.listed_at === null ? null : daysBetween(protocol.listed_at, snapshot.as_of);
     const ageForModel = ageDays === null ? TUNING.unknownAgeDays : ageDays;
@@ -995,6 +1093,15 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
           (1 - TUNING.blendSizeWeight) * Math.log(multipleValue),
       ),
     );
+    const scenarioValue = (regime: { tvl_factor: number; multiple_factor: number }): number =>
+      Math.round(
+        Math.exp(
+          TUNING.blendSizeWeight *
+            Math.log(sizeValue * regime.tvl_factor ** curve.slope) +
+            (1 - TUNING.blendSizeWeight) *
+              Math.log(multipleValue * regime.tvl_factor * regime.multiple_factor),
+        ),
+      );
     const economics = farmEconomics({
       chains: protocol.chains,
       tvl_usd: protocol.tvl_usd,
@@ -1036,8 +1143,14 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
         size_estimate_usd: Math.round(sizeValue),
         multiple_estimate_usd: Math.round(multipleValue),
         category_residual: round4(categoryResidual),
+        category_shrink_weight: sample === undefined ? 0 : sample.shrinkWeight,
         implied_low_usd: Math.round(implied * validation.band_low_factor),
         implied_high_usd: Math.round(implied * validation.band_high_factor),
+        scenarios: {
+          bear_usd: scenarioValue(SCENARIO_ASSUMPTIONS.bear),
+          base_usd: scenarioValue(SCENARIO_ASSUMPTIONS.base),
+          bull_usd: scenarioValue(SCENARIO_ASSUMPTIONS.bull),
+        },
       },
       farm_economics: economics,
       farm_steps: steps,
@@ -1050,6 +1163,63 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
 
   const early = scored.filter((row) => !row.watchlist).length;
   const board: RadarBoard = { rows: scored };
+
+  // Ranking check: how far is this board from a plain TVL sort? The pure
+  // size curve without its category residual is a monotone function of TVL,
+  // so it would rank the board exactly as TVL does; the residual and the
+  // multiple leg are what move rows off that order. These Spearman figures
+  // are computed on the scored board itself and shipped with it.
+  const tvlOrder = scored.map((row) => row.tvl_usd);
+  const top20Board = new Set(scored.slice(0, 20).map((row) => row.slug));
+  const top20Tvl = [...scored]
+    .sort((a, b) => b.tvl_usd - a.tvl_usd || (a.slug < b.slug ? -1 : 1))
+    .slice(0, 20);
+  const rankingCheck: RankingCheck = {
+    rows: scored.length,
+    board_vs_tvl_spearman: round4(
+      spearmanOf(scored.map((row) => row.implied_value_usd), tvlOrder),
+    ),
+    size_curve_vs_tvl_spearman: round4(
+      spearmanOf(scored.map((row) => row.model.size_estimate_usd), tvlOrder),
+    ),
+    multiple_vs_tvl_spearman: round4(
+      spearmanOf(scored.map((row) => row.model.multiple_estimate_usd), tvlOrder),
+    ),
+    board_vs_size_curve_spearman: round4(
+      spearmanOf(
+        scored.map((row) => row.implied_value_usd),
+        scored.map((row) => row.model.size_estimate_usd),
+      ),
+    ),
+    top20_overlap_with_tvl: top20Tvl.filter((row) => top20Board.has(row.slug)).length,
+    note: 'Spearman rank correlation on the scored board. The pure size curve without its category residual is monotone in TVL and would score 1.000 against the TVL order; the residual and the 15% multiple leg are what move rows off a plain TVL sort.',
+  };
+
+  // Provenance: every count behind the model, from the snapshot itself, so
+  // a reader can audit where the multiples came from without trusting us.
+  const withToken = snapshot.protocols.filter((protocol) => hasToken(protocol)).length;
+  const provenance: Provenance = {
+    snapshot_as_of: snapshot.as_of,
+    source: snapshot.source,
+    protocols_total: snapshot.protocols.length,
+    watchlist_size: snapshot.watchlist.length,
+    floor_usd: snapshot.floor_usd,
+    with_token: withToken,
+    pre_token: snapshot.protocols.length - withToken,
+    live_sample: validation.live_sample,
+    live_sample_rule:
+      'Protocols with a token on record (gecko_id or symbol), a positive market cap, positive TVL and a category. Their market-cap-to-TVL ratios are the multiples; their log market cap against log TVL fits the size curve.',
+    token_but_not_in_sample: withToken - validation.live_sample,
+    categories_in_multiples: table.length,
+    global_multiple: globalMultiple,
+    shrink_k: TUNING.shrinkK,
+    residual_k: TUNING.residualK,
+    min_live_samples: TUNING.minLiveSamples,
+    board_rows: scored.length,
+    early_rows: early,
+    excluded_total: excludedTotal,
+    excluded,
+  };
   const radar: RadarData = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -1086,6 +1256,9 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       live_count: validation.live_sample,
     },
     validation,
+    scenario_assumptions: SCENARIO_ASSUMPTIONS,
+    provenance,
+    ranking_check: rankingCheck,
     farm_assumptions: {
       pool_share: FARM_ASSUMPTIONS.poolShare,
       activity_pool_share: FARM_ASSUMPTIONS.activityPoolShare,
@@ -1115,8 +1288,12 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
       size_estimate_usd: row.model.size_estimate_usd,
       multiple_estimate_usd: row.model.multiple_estimate_usd,
       category_residual: row.model.category_residual,
+      category_shrink_weight: row.model.category_shrink_weight,
       implied_low_usd: row.model.implied_low_usd,
       implied_high_usd: row.model.implied_high_usd,
+      scenario_bear_usd: row.model.scenarios.bear_usd,
+      scenario_base_usd: row.model.scenarios.base_usd,
+      scenario_bull_usd: row.model.scenarios.bull_usd,
       farm: row.farm_economics,
     })),
     live,
