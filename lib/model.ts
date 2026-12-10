@@ -155,6 +155,25 @@ export interface PeerOddsReport {
   caveat: string;
 }
 
+export interface BacktestReport {
+  method: string;
+  cutoff_age_days: number;
+  known_age: number;
+  unknown_age_excluded: number;
+  train_protocols: number;
+  test_protocols: number;
+  value_train_live: number;
+  value_test_live: number;
+  value: ValidationEntry;
+  value_global_only: ValidationEntry;
+  peer_auc: number;
+  peer_brier: number;
+  peer_base_rate_brier: number;
+  peer_test_with_token: number;
+  peer_calibration: { bin: number; mean_predicted: number; actual_rate: number; count: number }[];
+  note: string;
+}
+
 export interface SensitivityEntry {
   scenario: string;
   positive: number;
@@ -278,6 +297,7 @@ export interface RadarData {
   provenance: Provenance;
   ranking_check: RankingCheck;
   peer_odds: PeerOddsReport;
+  backtest: BacktestReport;
   sensitivity: SensitivityEntry[];
   chart: ChartData;
   farm_assumptions: Record<string, number>;
@@ -336,7 +356,7 @@ const FARM_ASSUMPTIONS = {
   weeklyMinutes: 10,
 } as const;
 
-const MODEL_VERSION = 'radar-5';
+const MODEL_VERSION = 'radar-7';
 
 // Market-regime scenarios. These are stated assumptions, not forecasts: a
 // bear regime shrinks every protocol's TVL to 80% of the snapshot and
@@ -1165,6 +1185,105 @@ function runPeerOdds(snapshot: Snapshot): { report: PeerOddsReport; odds: Map<st
   };
 }
 
+// ---------------------------------------------------------------- backtest
+//
+// Temporal split beside the random-fold cross-validation: protocols with a
+// known listing date are split at the median age, the older cohort trains
+// both models exactly as shipped (85/15 value blend, peer-odds logistic
+// regression) and the younger cohort is scored untouched. Random folds can
+// flatter a model when neighbouring protocols resemble each other; a cohort
+// split asks the harder question of whether relationships fitted on older
+// protocols still price and rank newer ones. Protocols with no listing
+// date cannot be placed in a cohort and are excluded from this check only;
+// the shipped board still scores them. The peer-odds age feature is
+// extrapolated below the training range by construction, which is part of
+// what this measures, and the label stays cross-sectional prevalence, so
+// this is a cohort backtest, not a launch-event forecast.
+
+function runBacktest(snapshot: Snapshot): BacktestReport {
+  const ageOf = (protocol: SnapshotProtocol): number | null =>
+    protocol.listed_at === null ? null : daysBetween(protocol.listed_at, snapshot.as_of);
+  const known = snapshot.protocols.filter((protocol) => ageOf(protocol) !== null);
+  const ages = known.map((protocol) => ageOf(protocol) as number).sort((a, b) => a - b);
+  const cutoff = ages[Math.floor(ages.length / 2)] as number;
+  const train = known.filter((protocol) => (ageOf(protocol) as number) >= cutoff);
+  const test = known.filter((protocol) => (ageOf(protocol) as number) < cutoff);
+
+  const liveTrain = liveSample(train);
+  const liveTest = liveSample(test);
+  const curve = fitSizeCurve(liveTrain);
+  const multiples = buildMultiples(liveTrain);
+  const blendPredicted = liveTest.map((protocol) =>
+    Math.exp(
+      TUNING.blendSizeWeight * Math.log(sizeEstimate(curve, protocol, true)) +
+        (1 - TUNING.blendSizeWeight) *
+          Math.log(multipleEstimate(multiples, protocol, snapshot.as_of, FULL_MULTIPLE)),
+    ),
+  );
+  const globalPredicted = liveTest.map((protocol) =>
+    multipleEstimate(buildMultiples(liveTrain, 0), protocol, snapshot.as_of, {
+      shrinkK: 0,
+      growth: false,
+      chain: false,
+      maturity: false,
+      globalOnly: true,
+    }),
+  );
+  const actual = liveTest.map((protocol) => protocol.mcap_usd as number);
+
+  const labels = new Map<string, number>();
+  for (const protocol of snapshot.protocols) labels.set(protocol.slug, hasToken(protocol) ? 1 : 0);
+  const peerModel = fitPeerModel(
+    train,
+    labels,
+    snapshot.as_of,
+    PEER_FEATURES.map((_, index) => index),
+  );
+  const peerScores = test.map((protocol) => peerPredict(peerModel, protocol, snapshot.as_of));
+  const peerLabels = test.map((protocol) => labels.get(protocol.slug) as number);
+  const testBaseRate = peerLabels.reduce((sum, label) => sum + label, 0) / peerLabels.length;
+  const byScore = test
+    .map((protocol, i) => ({ score: peerScores[i] as number, label: peerLabels[i] as number }))
+    .sort((a, b) => a.score - b.score);
+  const peerCalibration: BacktestReport['peer_calibration'] = [];
+  for (let bin = 0; bin < 5; bin += 1) {
+    const slice = byScore.slice(
+      Math.floor((bin * byScore.length) / 5),
+      Math.floor(((bin + 1) * byScore.length) / 5),
+    );
+    peerCalibration.push({
+      bin: bin + 1,
+      mean_predicted: round4(slice.reduce((sum, row) => sum + row.score, 0) / slice.length),
+      actual_rate: round4(slice.reduce((sum, row) => sum + row.label, 0) / slice.length),
+      count: slice.length,
+    });
+  }
+  return {
+    method:
+      'Temporal cohort split at the median protocol age: the older cohort trains the shipped 85/15 value blend and peer-odds model, the younger cohort is scored untouched. Protocols with no listing date are excluded from this check only.',
+    cutoff_age_days: cutoff,
+    known_age: known.length,
+    unknown_age_excluded: snapshot.protocols.length - known.length,
+    train_protocols: train.length,
+    test_protocols: test.length,
+    value_train_live: liveTrain.length,
+    value_test_live: liveTest.length,
+    value: validationEntry('temporal backtest, 85/15 blend (older trains, younger tested)', blendPredicted, actual),
+    value_global_only: validationEntry('temporal backtest, global multiple only', globalPredicted, actual),
+    peer_auc: round4(aucOf(peerScores, peerLabels)),
+    peer_brier: round4(
+      peerScores.reduce((sum, score, i) => sum + (score - (peerLabels[i] as number)) ** 2, 0) /
+        peerScores.length,
+    ),
+    peer_base_rate_brier: round4(
+      peerLabels.reduce((sum, label) => sum + (testBaseRate - label) ** 2, 0) / peerLabels.length,
+    ),
+    peer_test_with_token: peerLabels.reduce((sum, label) => sum + label, 0),
+    peer_calibration: peerCalibration,
+    note: 'A cohort split, not a launch-event forecast: the snapshot measures TVL and token status once, so this checks whether relationships fitted on older protocols still price and rank younger ones. The peer-odds age feature is extrapolated below its training range here, by construction.',
+  };
+}
+
 // ---------------------------------------------------------------- farm plan
 //
 // A farm plan is seven steps for one protocol. Steps one, five, six and
@@ -1473,6 +1592,7 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
   const curve = fitSizeCurve(liveSample(snapshot.protocols));
   const validation = runValidation(snapshot);
   const peer = runPeerOdds(snapshot);
+  const backtest = runBacktest(snapshot);
 
   // The board is every pre-token protocol that is not a wrapped, staked or
   // bridged product. The excluded list counts the ones kept out, by reason.
@@ -1770,6 +1890,7 @@ export function scoreSnapshot(snapshot: Snapshot): ScoreResult {
     provenance,
     ranking_check: rankingCheck,
     peer_odds: peer.report,
+    backtest,
     sensitivity,
     chart,
     farm_assumptions: {
