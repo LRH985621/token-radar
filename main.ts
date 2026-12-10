@@ -8,7 +8,7 @@
 //   data.js       the dashboard payload (window.RADAR), the board without the
 //                 farm plans plus the live-token list and the multiples table
 //   dashboard/    a copy of this repo's dashboard (3 files)
-//   screenshots/  a copy of this repo's screenshots (3 images)
+//   screenshots/  a copy of this repo's screenshots (4 images: board, detail, filtered, model evidence)
 //   dossier.json  the submission dossier, built from /output by the kit's
 //                 vendor library (dashboard files + screenshots, first
 //                 screenshot is the cover)
@@ -121,7 +121,7 @@ function main(argv: string[]): void {
     `token radar: ${counts.protocols} protocols, ${watchlist} on the watchlist, ${rows} rows scored (${early} early, ${live} live set aside, ${keptOut} wrapped or staked products kept out)`,
   );
   console.log(
-    `token radar: wrote ${OUT_DIR}/board.json, ${OUT_DIR}/data.js, ${OUT_DIR}/dashboard (3 files), ${OUT_DIR}/screenshots (3 images) and ${OUT_DIR}/dossier.json`,
+    `token radar: wrote ${OUT_DIR}/board.json, ${OUT_DIR}/data.js, ${OUT_DIR}/dashboard (3 files), ${OUT_DIR}/screenshots (4 images: board, detail, filtered, model evidence) and ${OUT_DIR}/dossier.json`,
   );
 }
 

@@ -11,7 +11,7 @@ if it launched — judged from the live-token market, not from a hunch.
 
 The entry reads one frozen DefiLlama snapshot (758 protocols, dated
 2026-11-14) and scores every protocol without a token by implied value —
-what its token might be worth if it launched. Model `radar-4` blends two
+what its token might be worth if it launched. Model `radar-5` keeps the radar-4 blend of two
 estimates in log space, 85% a Huber-robust size curve and 15% a
 category-multiple model (radar-3 used 70/30; the validation weight sweep
 below is why it moved):
@@ -56,6 +56,28 @@ beside it is model error, and it is wider on purpose. The two are labelled
 apart everywhere they appear: `board.json`, the dashboard payload and the
 detail drawer.
 
+Beside the value blend sits an independent evidence layer: peer odds. A
+regularised logistic regression (L2 penalty 10, 400 fixed gradient-descent
+iterations, features standardised on the training folds) tells the 416
+snapshot protocols with a token on record from the 342 without, using log
+TVL, log chain count, log age since listing, clamped seven-day change
+(missing values carry their own indicators) and the category's token rate
+smoothed toward the global rate with weight n / (n + 20), always read from
+the training folds only. Five-fold cross-validation on the same slug hash
+as the value model gives an out-of-fold AUC of 0.755, against 0.509 for
+TVL alone and 0.648 for the category rate alone; Brier score 0.200 against
+0.248 for predicting the base rate for everyone. A negative control refits
+the whole pipeline, category rates included, on shuffled labels ten times
+and falls back to AUC 0.488 (sd 0.045, range 0.394–0.571), so the 0.755 is
+signal in the features, not leakage in the pipeline. Each row's shipped
+odds are its out-of-fold prediction, so no row's own label trained the
+model that scored it; on the board they run from 1% to 90%, median 43%.
+The caveat is printed wherever the odds appear: a token protocol's TVL in
+this snapshot is measured after its launch, and "has a token" is a
+cross-sectional label with no stated horizon, so the odds measure peer
+prevalence — how much a pre-token protocol resembles peers that already
+launched — not a causal launch forecast.
+
 Every row also gets a 7-step farm plan, fitted to its category, TVL, first
 chain and age: gas is $8 on Ethereum and $2 elsewhere, capital runs $50 to
 $150 by TVL, and the hold runs 30 to 60 days by age. Two steps are pure
@@ -63,12 +85,19 @@ safety — claim only from the protocol's own links, and verify every
 contract address against its own docs. The plan is also priced: under
 stated assumptions (an airdrop pool worth 5% of implied value, half split
 evenly across eligible wallets estimated as TVL over a $20,000 average
-balance and half pro rata to capital; launch probability 35% for watchlist
-or large protocols, 25% mid-size, 15% early; capital costing 5% a year),
-expected value minus gas and capital cost gives each row a verdict —
-123 positive, 23 marginal, 52 negative — with sensitivity bounds that
-halve and double the pool share. A plan that does not pay for its gas says
-so.
+balance and half pro rata to capital; launch propensity is the row's
+out-of-fold peer odds, replacing the old 35/25/15 tier guesses; capital
+costing 5% a year), expected value minus gas and capital cost gives each
+row a verdict — 135 positive, 23 marginal, 40 negative. Hands-on effort is
+the plan's own step timings (40 minutes once plus 10 minutes a week), and
+every row reports net expected value per hands-on hour beside the verdict,
+so plans can be ranked by what an hour of farming is worth. Each row also
+carries its flip points — the peer odds, pool share and gas multiplier at
+which its net crosses zero — and the model card summarises how many
+verdicts flip when one lever moves at a time: halving the pool share or
+the odds flips 51 of 198 verdicts (107 positive), doubling the pool flips
+45 (158 positive), doubling gas flips 51. A plan that does not pay for its
+gas says so.
 
 ## How to run
 
@@ -91,9 +120,11 @@ Everything goes to `/output`:
 - `data.js` — the dashboard payload (`window.RADAR`): the board without
   the farm plans, plus the live-token list, the multiples table with each
   category's sample size and shrink weight, the scenario assumptions, the
-  data provenance and the board-versus-TVL ranking check
+  data provenance, the board-versus-TVL ranking check, the peer-odds
+  report (AUCs, coefficients, calibration, negative control), the
+  sensitivity table and the chart data
 - `dashboard/` — a copy of the dashboard (3 files)
-- `screenshots/` — a copy of the dashboard screenshots (3 images)
+- `screenshots/` — a copy of the dashboard screenshots (4 images: board, detail, filtered, model evidence)
 - `dossier.json` — the submission dossier, built from `/output` by the
   kit's vendor library
 
@@ -112,17 +143,24 @@ The model card below the table shows the formula, the cross-validation
 table with the weight sweep and ablations, the per-category multiples table
 (sample size n, raw median, shrink weight n/(n+8) and shrunk multiple), a
 provenance table, the scenario assumptions, the ranking check against a
-plain TVL sort, the farm-economics assumptions, and the exclusion
-breakdown. The detail drawer also shows both component estimates, the
+plain TVL sort, two hand-written SVG charts (the live-token scatter with
+the fitted size curve, and the out-of-fold residual histogram), the
+peer-odds evidence (AUCs against baselines, coefficients, calibration
+deciles, the shuffled-label negative control and its caveat), the
+farm-economics assumptions with the one-lever-at-a-time sensitivity table,
+and the exclusion breakdown. The board carries a peer-odds column beside
+implied value. The detail drawer also shows both component estimates, the
 uncertainty band, the category shrink weight, the three scenario values,
-and the farm plan's expected value, costs, sensitivity bounds and verdict.
-Deep links `?view=validation` and `?view=provenance` scroll those sections
-into frame. The whole dashboard is one dark board, gold on deep blue, and
-its source stays under the 65,536-byte limit.
+and the farm plan's peer odds, expected value, costs, sensitivity bounds,
+hands-on effort, net per hands-on hour, flip points and verdict.
+Deep links `?view=validation`, `?view=provenance`, `?view=charts` and
+`?view=peer-odds` scroll those sections into frame. The whole dashboard is
+one dark board, gold on deep blue, and its source stays under the
+65,536-byte limit.
 
 ## Model
 
-Model version `radar-4`. The scoring is one pure function of the snapshot
+Model version `radar-5`. The scoring is one pure function of the snapshot
 figures: no protocol name is special-cased, no row is hand picked, and the
 dashboard recomputes all 198 rows with zero error against `board.json`.
 
@@ -142,18 +180,18 @@ because market caps span four orders of magnitude.
 | Huber size curve only | 2.095 | 1.592 | 86.0% | 0.180 | 0.428 |
 | Size curve + category residual | 2.109 | 1.594 | 86.0% | 0.169 | 0.412 |
 | Blend at 70% size weight (radar-3) | 2.139 | 1.633 | 88.8% | 0.145 | 0.402 |
-| **radar-4 blend (85% size, 15% multiple)** | **2.120** | **1.608** | **87.8%** | **0.160** | **0.408** |
-| radar-4 without category residual | 2.106 | 1.600 | 87.3% | 0.171 | 0.421 |
-| radar-4 without growth factor | 2.119 | 1.607 | 87.7% | 0.161 | 0.408 |
-| radar-4 without chain factor | 2.120 | 1.607 | 88.1% | 0.160 | 0.408 |
-| radar-4 without maturity factor | 2.120 | 1.607 | 87.5% | 0.161 | 0.406 |
+| **radar-5 blend (85% size, 15% multiple)** | **2.120** | **1.608** | **87.8%** | **0.160** | **0.408** |
+| radar-5 without category residual | 2.106 | 1.600 | 87.3% | 0.171 | 0.421 |
+| radar-5 without growth factor | 2.119 | 1.607 | 87.7% | 0.161 | 0.408 |
+| radar-5 without chain factor | 2.120 | 1.607 | 88.1% | 0.160 | 0.408 |
+| radar-5 without maturity factor | 2.120 | 1.607 | 87.5% | 0.161 | 0.406 |
 
 What the validation says, plainly: radar-2's raw category medians priced
 worse than the global median alone — thin categories are noise — and the
 size curve is the single strongest ingredient. A weight sweep on the same
 folds (size weight 0.70 → 0.80 → 0.85 → 0.90 → 1.00, residual kept) improves
 log RMSE at every step (2.139 → 2.125 → 2.120 → 2.115 → 2.109) and Spearman
-peaks around 0.85 (0.402 → 0.405 → 0.408 → 0.407 → 0.412). radar-4 takes
+peaks around 0.85 (0.402 → 0.405 → 0.408 → 0.407 → 0.412). the blend takes
 85/15: it cuts log RMSE by 13% against radar-2 (2.434 → 2.120), lifts
 Spearman from 0.351 to 0.408, and improves on radar-3's 70/30 on both
 measures. The pure size curve still scores slightly better (2.095 / 0.428);
